@@ -19,6 +19,9 @@ export const PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS = 5 * 60_000;
 export const SESSION_TREE_NAVIGATION_PROXY_TIMEOUT_MS = 5 * 60_000;
 export const SESSION_TREE_FORK_PROXY_TIMEOUT_MS = 5 * 60_000;
 export const WORKSPACE_FILE_FEDERATION_TIMEOUT_MS = 30_000;
+// The mailbox inbox long-poll can wait up to the route's 60 s cap; the
+// federation timeout must outlive the wait instead of cutting it short.
+export const MAILBOX_INBOX_FEDERATION_TIMEOUT_MS = 70_000;
 // Accommodates the bounded 1,000-entry tree and escaped paths/content while
 // keeping every workspace-file JSON hop finite after response headers.
 export const WORKSPACE_FILE_JSON_RESPONSE_BODY_MAX_BYTES = 32 * 1024 * 1024;
@@ -149,6 +152,11 @@ export const FEDERATED_HTTP_ROUTES = [
   { method: "GET", path: "/projects/trust" },
   { method: "GET", path: "/projects/:projectId/workspaces/:workspaceId/trust" },
   { method: "PUT", path: "/projects/:projectId/workspaces/:workspaceId/trust" },
+  { method: "POST", path: "/mailbox/:sessionId/post" },
+  { method: "GET", path: "/mailbox/:sessionId/inbox", timeoutMs: MAILBOX_INBOX_FEDERATION_TIMEOUT_MS },
+  { method: "POST", path: "/mailbox/:sessionId/ack" },
+  { method: "GET", path: "/mailbox/summary" },
+  { method: "GET", path: "/mailbox/archive" },
   { method: "GET", path: "/status" },
   { method: "GET", path: "/notices" },
   { method: "POST", path: "/notices/dismiss" },

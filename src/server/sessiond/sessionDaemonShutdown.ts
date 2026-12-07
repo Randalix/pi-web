@@ -15,6 +15,8 @@ export interface SessionDaemonShutdownDependencies {
   pluginBackends: { closeAll(): void | Promise<void> };
   workspaceProviders: { closeAll(): void | Promise<void> };
   workspaceRemovals: { closeAll(): void | Promise<void> };
+  /** Foreign-backend delegate shutdown (SessionBackendRouter); optional. */
+  sessionBackendRouter?: { shutdownDelegates(): void | Promise<void> };
   closeServer(): void | Promise<void>;
 }
 
@@ -27,6 +29,9 @@ export interface SessionDaemonShutdownOptions {
 /** Quiesces ingress, disposes consumers, then tears down plugin providers and dependencies. */
 export async function runSessionDaemonShutdown(options: SessionDaemonShutdownOptions): Promise<void> {
   const { dependencies } = options;
+  const sessionBackendRouter = dependencies.sessionBackendRouter;
+  const delegateShutdown: readonly (readonly [string, () => void | Promise<void>])[] =
+    sessionBackendRouter === undefined ? [] : [["shutdown session backend delegates", () => sessionBackendRouter.shutdownDelegates()]];
   const operations: readonly (readonly [string, () => void | Promise<void>])[] = [
     ["quiesce server", () => dependencies.quiesceServer()],
     // Revoke plugin-owned admission as soon as host ingress is closed.
@@ -40,6 +45,9 @@ export async function runSessionDaemonShutdown(options: SessionDaemonShutdownOpt
     // Plugin capability cleanup must finish while its host-owned sessions remain available.
     ["stop server plugins", () => dependencies.serverPlugins.stop()],
     ["dispose sessions", () => dependencies.sessions.dispose()],
+    // Foreign-backend agents are session-shaped resources: close them while
+    // the event hub is still alive, right after the Pi sessions.
+    ...delegateShutdown,
     ["close server", () => dependencies.closeServer()],
     ["dispose auth", () => dependencies.auth.dispose()],
     ["flush session unread state", () => dependencies.unreadStore.flush()],

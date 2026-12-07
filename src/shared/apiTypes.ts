@@ -1564,6 +1564,12 @@ export interface SessionPinsChangedEvent {
   revision: number;
 }
 
+/** A mailbox post landed for a recipient session; inbox views can refresh. */
+export interface MailboxChangedEvent {
+  type: "mailbox.changed";
+  sessionId: string;
+}
+
 export type GlobalSessionEvent =
   | Extract<SessionUiEventBody, { type: "status.update" | "activity.update" | "session.name" | "session.created" }>
   | SessionNotificationSummaryEvent
@@ -1572,5 +1578,6 @@ export type GlobalSessionEvent =
   | ModelScopeChangedEvent
   | WorkspaceChangedEvent
   | SessionPinsChangedEvent
-  | ServerNoticeEvent;
+  | ServerNoticeEvent
+  | MailboxChangedEvent;
 export type RealtimeEvent = GlobalSessionEvent | MachineStatusUiEvent;

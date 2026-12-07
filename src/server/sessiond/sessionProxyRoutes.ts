@@ -158,6 +158,9 @@ export function registerSessionProxyRoutes(
   app.all(`${prefix}/auth/*`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/sessions`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/sessions/*`, (request, reply) => proxy(request, reply));
+  // The cross-agent mailbox lives in sessiond; forward its whole HTTP surface
+  // (post, inbox long-poll, ack, summary, archive) like the session routes.
+  app.all(`${prefix}/mailbox/*`, (request, reply) => proxy(request, reply));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

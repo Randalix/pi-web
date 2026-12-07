@@ -100,6 +100,12 @@ import { registerPairedPluginBackendRoutes } from "./sessiond/pluginBackendRoute
 import { registerWorkspaceRemovalRoutes } from "./sessiond/workspaceRemovalRoutes.js";
 import { createWorkspaceProviderRuntimeSnapshot } from "./workspaces/workspaceCatalog.js";
 import { WorkspaceRemovalService } from "./workspaces/workspaceRemovalService.js";
+import { SessionBackendRegistry } from "./sessions/custom/sessionBackendRegistry.js";
+import { SessionBackendRouter } from "./sessions/custom/sessionBackendRouter.js";
+import { AntigravitySessionService } from "./sessions/antigravity/antigravitySessionService.js";
+import { PersistentMailboxStore } from "./sessions/custom/mailboxStore.js";
+import { registerMailboxRoutes } from "./sessions/custom/mailboxRoutes.js";
+import { MailboxNudger } from "./sessions/custom/mailboxNudger.js";
 
 const daemonEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...process.env });
 const daemonLaunchCwd = process.cwd();
@@ -260,6 +266,7 @@ async function createSessionDaemonRuntime() {
     lateHostCapabilities: [PI_WEB_HOST_WORKSPACES_CAPABILITY, PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_V2_CAPABILITY, PI_WEB_HOST_SESSION_STATE_CAPABILITY, PI_WEB_HOST_PROJECT_TRUST_CAPABILITY],
   });
   let sessionsForFailedConstruction: PiSessionService | undefined;
+  let routedSessionsForFailedConstruction: SessionBackendRouter | undefined;
   let projectLifecycleForFailedConstruction: ProjectLifecycleService | undefined;
   try {
     const pins = new SessionPinStore(
@@ -411,6 +418,39 @@ async function createSessionDaemonRuntime() {
     sessionsForFailedConstruction = sessions;
     await sessions.restoreInterventionState();
     auth.subscribe((change) => { sessions.applyAuthChange(change); });
+    // Foreign session backends live outside the Pi transcript system; the
+    // registry-backed router decides ownership per request and keeps Pi as the
+    // default owner for every session without a registry record.
+    const backendRegistry = new SessionBackendRegistry();
+    const antigravitySessions = new AntigravitySessionService({ eventHub, registry: backendRegistry });
+    const routedSessions = new SessionBackendRouter({
+      pi: sessions,
+      delegates: { antigravity: antigravitySessions },
+      registry: backendRegistry,
+      onDelegateError: (backend, error) => { app.log.error({ err: error, backend }, "session backend delegate failed"); },
+    });
+    routedSessionsForFailedConstruction = routedSessions;
+    // Cross-agent mailbox: durable store under the instance data directory,
+    // plus a structured auto-nudge that prompts idle recipient sessions.
+    const mailboxNudger = new MailboxNudger({
+      router: routedSessions,
+      resolveCwd: async (sessionId) => {
+        const record = backendRegistry.get(sessionId);
+        if (record !== undefined) return record.cwd;
+        // Pi sessions resolve through the same workspace search the location
+        // route uses; foreign sessions are already answered by the registry.
+        const workspaces = await statusAttribution.knownWorkspaces();
+        const found = await sessions.findSession(sessionId, workspaces.map((workspace) => workspace.path));
+        return found?.cwd;
+      },
+      onError: (error) => { app.log.error({ err: error }, "mailbox auto-nudge failed"); },
+    });
+    const mailbox = new PersistentMailboxStore(piWebDataDir(daemonEnvironment), {
+      onPost: (message) => {
+        eventHub.publishRealtime({ type: "mailbox.changed", sessionId: message.to });
+        void mailboxNudger.notify(message);
+      },
+    });
     // Current workspace authority and session ownership become available at
     // one atomic late boundary, so no dependent can start against a partial host.
     await serverPlugins.resumeWithHostCapabilityFactories([
@@ -481,6 +521,7 @@ async function createSessionDaemonRuntime() {
           catalogRefresher,
           auth,
           sessions,
+          sessionBackendRouter: routedSessions,
           unreadStore,
           pluginBackends,
           workspaceProviders,
@@ -495,7 +536,7 @@ async function createSessionDaemonRuntime() {
       await stateOwnership.release();
     };
     projectLifecycle.scheduleCleanup(); // One delayed pass for existing persisted unread, if any.
-    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
+    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, routedSessions, mailbox, pins, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
   } catch (error) {
     await projectLifecycleForFailedConstruction?.closeAll();
     try {
@@ -508,11 +549,16 @@ async function createSessionDaemonRuntime() {
     } catch (disposeError) {
       app.log.error({ err: disposeError }, "session daemon construction failed and PI session disposal was incomplete");
     }
+    try {
+      await routedSessionsForFailedConstruction?.shutdownDelegates();
+    } catch (disposeError) {
+      app.log.error({ err: disposeError }, "session daemon construction failed and session backend delegate shutdown was incomplete");
+    }
     throw error;
   }
 }
 
-function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
+function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, routedSessions, mailbox, pins, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
   registerProjectMutationRoutes(app, projectLifecycle, piWebConfigEnforcedSettings(daemonEnvironment)[DEFAULT_WORKTREE_FOLDER_SETTING]);
   registerPluginCatalogRoutes(app, { projects, workspaces: workspaceProviders, sessions, pins });
   registerPluginSessionLifecycleRoutes(app, {
@@ -523,9 +569,15 @@ function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttributio
   registerMachineStatusRoutes(app, machineStatus);
   registerServerNoticeRoutes(app, serverNotices);
   registerAuthRoutes(app, auth);
-  registerMcpAuthRoutes(app, sessions);
-  registerSessionRoutes(app, sessions, eventHub);
+  registerMcpAuthRoutes(app, routedSessions);
+  registerSessionRoutes(app, routedSessions, eventHub);
+  // The location lookup needs Pi-internal findSession, which the router does
+  // not implement; foreign sessions are found through the workspace search
+  // anyway, so this route stays on the Pi service.
   registerSessionLocationRoutes(app, { sessions, workspaces: statusAttribution });
+  // Sessiond registers routes unprefixed; the web layer adds /api and the
+  // proxy strips it again, so the mailbox surface is /mailbox/... here.
+  registerMailboxRoutes(app, mailbox);
   registerWorkspaceCatalogRoutes(app, {
     projects,
     workspaces: workspaceProviders,
