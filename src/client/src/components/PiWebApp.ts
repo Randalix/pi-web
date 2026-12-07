@@ -9,7 +9,7 @@ import { guard } from "lit/directives/guard.js";
 import { keyed } from "lit/directives/keyed.js";
 import { markdownWorkspaceContext, type MarkdownWorkspaceContext, type WorkspaceFileOpenRequest } from "../formatting/workspaceLinks";
 import { DEFAULT_CHAT_BEHAVIORS, type ChatBehaviors } from "../chatBehaviors";
-import { configApi, piWebApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigResponse, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionLocation, type SessionModel, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
+import { configApi, piWebApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigResponse, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionBackend, type SessionInfo, type SessionLocation, type SessionModel, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
 import type { AppAction } from "../actions";
 import { initialAppState, type AppState, type ModelDialogOrigin } from "../appState";
 import { browserErrorContext, browserErrorScopeKey, BrowserErrorReporter, clearBrowserError, machineBrowserErrorScope, visibleBrowserErrors, workspaceBrowserErrorScope, type BrowserError, type BrowserErrorScope } from "../browserErrors";
@@ -92,7 +92,8 @@ import { canDeleteWorkspace, isWorkspaceDeletionPending, isWorkspaceDeletionRunP
 import "./MachineList";
 import "./ProjectList";
 import "./WorkspaceList";
-import { sessionNavigationCandidates, unreadSessionCount } from "./SessionList";
+import { sessionNavigationCandidates, sessionNavigationMessages, unreadSessionCount } from "./SessionList";
+import { terminalResumeCommand } from "../terminalResume";
 import "./SessionCleanupDialog";
 import "./SessionRenameDialog";
 import "./RestartDialog";
@@ -1884,6 +1885,24 @@ export class PiWebApp extends LitElement {
     this.refreshSelectedWorkspaceTool(availableTool);
   }
 
+  /**
+   * Escape hatch for sessions owned by an external backend: open the selected
+   * workspace terminal and run the backend CLI's own resume command there.
+   */
+  private resumeSessionInTerminal(session: SessionInfo): void {
+    const command = terminalResumeCommand(session);
+    if (command === undefined) return;
+    const machineId = selectedMachineId(this.state);
+    const workspace = this.state.selectedWorkspace;
+    if (workspace === undefined) return;
+    const scope = workspaceBrowserErrorScope(machineId, workspace.projectId, workspace.id);
+    this.workspaceTerminal("core", workspace, machineId)
+      .runCommand({ title: sessionNavigationMessages.t("resumeInTerminal"), command, open: true })
+      .catch((error: unknown) => {
+        this.browserErrors.reportLocalized(scope, () => errorMessage(error));
+      });
+  }
+
   private openTerminal(options?: { terminalId?: string | undefined }): void {
     const machineId = selectedMachineId(this.state);
     const workspace = this.state.selectedWorkspace;
@@ -2436,6 +2455,8 @@ export class PiWebApp extends LitElement {
     viewWorkspaceRemovalOutput: (workspace: Workspace) => { void this.viewWorkspaceRemovalOutput(workspace); },
     archivedCollapsed: () => { void this.sessions.clearSelectionAfterArchivedCollapse(); },
     startSession: () => { this.startSessionFromNavigation(); },
+    startAntigravitySession: () => { this.startSessionFromNavigation("antigravity"); },
+    resumeSessionInTerminal: (session: SessionInfo) => { this.resumeSessionInTerminal(session); },
     selectSession: (session: SessionInfo) => this.selectNavigationItem("sessions", "chat", () => this.selectSessionFromNavigation(session)),
     renameSession: (session: SessionInfo) => { this.sessionRenameTarget = { session, machineId: selectedMachineId(this.state) }; },
     markSessionRead: (session: SessionInfo) => { this.markSessionsRead([session]); },
@@ -2586,6 +2607,8 @@ export class PiWebApp extends LitElement {
         .onViewWorkspaceRemovalOutput=${this.navigationActions.viewWorkspaceRemovalOutput}
         .onArchivedCollapsed=${this.navigationActions.archivedCollapsed}
         .onStartSession=${this.navigationActions.startSession}
+        .onStartAntigravitySession=${this.navigationActions.startAntigravitySession}
+        .onResumeSessionInTerminal=${this.navigationActions.resumeSessionInTerminal}
         .onSelectSession=${this.navigationActions.selectSession}
         .onRenameSession=${this.navigationActions.renameSession}
         .onMarkSessionRead=${this.navigationActions.markSessionRead}
@@ -2641,15 +2664,15 @@ export class PiWebApp extends LitElement {
     }
   }
 
-  private startSessionFromNavigation(): void {
+  private startSessionFromNavigation(backend?: SessionBackend): void {
     const seq = ++this.navigationSelectionSeq;
     const isCurrentSelection = () => seq === this.navigationSelectionSeq;
 
     this.navigationSections.advanceAfterSelection("sessions");
-    this.startSessionAndOpenChat(isCurrentSelection);
+    this.startSessionAndOpenChat(isCurrentSelection, backend);
   }
 
-  private startSessionAndOpenChat(shouldComplete: () => boolean = () => true): void {
+  private startSessionAndOpenChat(shouldComplete: () => boolean = () => true, backend?: SessionBackend): void {
     // Open Chat before publishing the creation token; completion owns only
     // that token and leaves subsequent surface navigation untouched.
     const navigationSeq = this.navigationSelectionSeq;
@@ -2657,7 +2680,7 @@ export class PiWebApp extends LitElement {
     const workspace = this.state.selectedWorkspace;
     if (!isCurrent()) return;
     if (this.effectiveMainView() !== "chat") this.selectMainView("chat", { invalidateNavigationSelection: false });
-    const start = this.sessions.beginSessionStart();
+    const start = this.sessions.beginSessionStart(backend === undefined ? undefined : { backend });
     if (start === undefined) return;
     void start.completion.catch((error: unknown) => {
       if (workspace === undefined) return;

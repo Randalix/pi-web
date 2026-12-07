@@ -357,6 +357,16 @@ describe("session API compatibility", () => {
     expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ cwd: "/repo" });
   });
 
+  it("carries the requested session backend in the start request body when one is supplied", async () => {
+    const fetchMock = stubSequenceFetch([jsonResponse(sessionInfoResponse("s 1"))]);
+
+    await sessionsApi.startSession("/repo", "remote a", "pending-session-3-k2x9", "antigravity");
+
+    expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/machines/remote%20a/sessions");
+    expect(fetchCall(fetchMock, 0)[1]?.method).toBe("POST");
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 0)[1]))).toEqual({ cwd: "/repo", startupToken: "pending-session-3-k2x9", backend: "antigravity" });
+  });
+
   it("adds cwd context when session refs include a workspace", async () => {
     const fetchMock = stubJsonFetch({ accepted: true });
 

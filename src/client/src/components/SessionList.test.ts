@@ -107,6 +107,71 @@ describe("intervention navigation", () => {
   });
 });
 
+describe("session backend surface", () => {
+  it("marks antigravity and claude sessions and keeps pi and backend-less rows quiet", async () => {
+    const list = sessionList([
+      session("agy", { backend: "antigravity", externalSessionId: "acp_1" }),
+      session("claude", { backend: "claude", externalSessionId: "abc-123" }),
+      session("pi", { backend: "pi" }),
+      session("plain"),
+    ], new Set());
+    document.body.append(list);
+    await list.updateComplete;
+    const badges = (id: string) => [...(list.shadowRoot?.querySelector(`[data-session-id="${id}"] .row-badges`)?.children ?? [])]
+      .map((badge) => badge.textContent);
+    expect(badges("agy")).toEqual(["AGY"]);
+    expect(list.shadowRoot?.querySelector('[data-session-id="agy"] .badge')?.getAttribute("title")).toBe("Antigravity (ACP)");
+    expect(badges("claude")).toEqual(["Claude"]);
+    expect(list.shadowRoot?.querySelector('[data-session-id="pi"] .row-badges')).toBeNull();
+    expect(list.shadowRoot?.querySelector('[data-session-id="plain"] .row-badges')).toBeNull();
+  });
+
+  it("offers the antigravity start action next to the unchanged default start button when enabled", async () => {
+    const list = sessionList([session("a")], new Set());
+    list.canStart = true;
+    list.onStart = vi.fn();
+    list.onStartAntigravity = vi.fn();
+    document.body.append(list);
+    await list.updateComplete;
+    const agyButton = list.shadowRoot?.querySelector<HTMLButtonElement>(".start-antigravity-session-button");
+    if (!agyButton) throw new Error("Missing antigravity start button");
+    expect(agyButton.getAttribute("aria-label")).toBe("New Antigravity session");
+    agyButton.click();
+    expect(list.onStartAntigravity).toHaveBeenCalledOnce();
+    expect(list.onStart).not.toHaveBeenCalled();
+    list.onStartAntigravity = undefined;
+    await list.updateComplete;
+    expect(list.shadowRoot?.querySelector(".start-antigravity-session-button")).toBeNull();
+    expect(list.shadowRoot?.querySelector(".start-session-button")).not.toBeNull();
+  });
+
+  it("offers resume in terminal only for external-backend sessions with a safe external id", async () => {
+    const agy = session("agy", { backend: "antigravity", externalSessionId: "acp_1" });
+    const list = sessionList([
+      agy,
+      session("hostile", { backend: "claude", externalSessionId: "a; rm -rf /" }),
+      session("pi", { backend: "pi", externalSessionId: "p1" }),
+      session("noid", { backend: "claude" }),
+    ], new Set());
+    list.onResumeInTerminal = vi.fn();
+    document.body.append(list);
+    for (const id of ["agy", "hostile", "pi", "noid"]) {
+      await openSessionMenu(list, id);
+      const resume = [...(list.shadowRoot?.querySelectorAll<HTMLButtonElement>(".action-menu-panel button") ?? [])]
+        .find((button) => button.textContent === "Resume in terminal");
+      if (id === "agy") {
+        if (!resume) throw new Error("Missing resume action");
+        resume.click();
+        await list.updateComplete;
+        expect(list.onResumeInTerminal).toHaveBeenCalledExactlyOnceWith(agy);
+      } else {
+        expect(resume, id).toBeUndefined();
+      }
+    }
+    expect(list.onResumeInTerminal).toHaveBeenCalledOnce();
+  });
+});
+
 describe("sessionRowUnread", () => {
   it("flags tracked current sessions regardless of activity state", () => {
     expect(sessionRowUnread(session("s"), new Set(["s"]))).toBe(true);

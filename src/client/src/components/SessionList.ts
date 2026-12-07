@@ -8,6 +8,7 @@ import { shortSessionId } from "../sessionLabels";
 import type { SessionLabelItem } from "../plugins/types";
 import { renderSessionLabelItems } from "./sessionLabel";
 import { isArchivableSessionInfo, isTransientNewSessionInfo } from "../sessionPersistence";
+import { terminalResumeCommand } from "../terminalResume";
 import { normalizeSessionPath } from "../sessionPaths";
 import { isSessionActive } from "../../../shared/activity";
 import { CORE_STATUS_FLAGS, type StatusFlags } from "../../../shared/machineStatus";
@@ -79,6 +80,8 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
   @property({ type: Boolean, reflect: true }) collapsed = false;
   @property({ attribute: false }) onSelect?: (session: SessionInfo) => void;
   @property({ attribute: false }) onStart?: () => void;
+  @property({ attribute: false }) onStartAntigravity?: (() => void) | undefined;
+  @property({ attribute: false }) onResumeInTerminal?: ((session: SessionInfo) => void) | undefined;
   @property({ attribute: false }) onToggleCollapsed?: () => void;
   @property({ attribute: false }) onArchivedCollapsed?: () => void;
   @property({ attribute: false }) onFocusPreviousSection?: () => void | Promise<void>;
@@ -426,7 +429,10 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
 
   private renderStartButton() {
     const title = this.startingCount > 0 ? sessionNavigationMessages.t("startAnother") : sessionNavigationMessages.t("start");
-    return html`<button class="ui-button ui-button--icon start-session-button" title=${title} aria-label=${title} ?disabled=${!this.canStart} @click=${(event: MouseEvent) => { event.stopPropagation(); this.onStart?.(); }}>+</button>`;
+    return html`
+      ${this.onStartAntigravity === undefined ? null : html`<button class="ui-button ui-button--icon start-antigravity-session-button" title=${sessionNavigationMessages.t("startAntigravity")} aria-label=${sessionNavigationMessages.t("startAntigravity")} ?disabled=${!this.canStart} @click=${(event: MouseEvent) => { event.stopPropagation(); this.onStartAntigravity?.(); }}>AG</button>`}
+      <button class="ui-button ui-button--icon start-session-button" title=${title} aria-label=${title} ?disabled=${!this.canStart} @click=${(event: MouseEvent) => { event.stopPropagation(); this.onStart?.(); }}>+</button>
+    `;
   }
 
   private renderStartingSession() {
@@ -615,6 +621,7 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
                 ` : null}
                 ${session.parentSessionPath !== undefined ? html`<button class="ui-button ui-menu-item" title=${sessionNavigationMessages.t("detach")} @click=${() => { this.openMenuSessionId = undefined; this.onDetachParent?.(session); }}>${sessionNavigationMessages.t("detach")}</button>` : null}
                 ${canArchive ? html`<button class="ui-button ui-menu-item" title=${isWorking ? sessionNavigationMessages.t("stopBeforeReload") : sessionNavigationMessages.t("reloadTitle")} ?disabled=${isWorking} @click=${() => { this.openMenuSessionId = undefined; this.onReload?.(session); }}>${sessionNavigationMessages.t("reload")}</button>` : null}
+                ${this.onResumeInTerminal === undefined || terminalResumeCommand(session) === undefined ? null : html`<button class="ui-button ui-menu-item" title=${sessionNavigationMessages.t("resumeInTerminalTitle")} @click=${() => { this.openMenuSessionId = undefined; this.onResumeInTerminal?.(session); }}>${sessionNavigationMessages.t("resumeInTerminal")}</button>`}
               `}
         </div>
         <div class="ui-menu-group" data-menu-group="details">
@@ -665,8 +672,21 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
    * hide them.
    */
   private renderRowBadges(row: SessionRow) {
-    if (row.depth <= 2) return null;
-    return html`<span class="row-badges"><span class="badge">${sessionNavigationMessages.t("depth", { count: row.depth })}</span></span>`;
+    const backendBadge = this.renderBackendBadge(row.session);
+    const depthBadge = row.depth > 2 ? html`<span class="badge">${sessionNavigationMessages.t("depth", { count: row.depth })}</span>` : null;
+    if (backendBadge === null && depthBadge === null) return null;
+    return html`<span class="row-badges">${backendBadge}${depthBadge}</span>`;
+  }
+
+  /** Pi and backend-less sessions stay badge-free; only external backends are marked. */
+  private renderBackendBadge(session: SessionInfo) {
+    if (session.backend === "antigravity") {
+      return html`<span class="badge" title=${sessionNavigationMessages.t("backendAntigravityBadgeTitle")}>${sessionNavigationMessages.t("backendAntigravityBadge")}</span>`;
+    }
+    if (session.backend === "claude") {
+      return html`<span class="badge">${sessionNavigationMessages.t("backendClaudeBadge")}</span>`;
+    }
+    return null;
   }
 
   private handleSessionKeydown(event: KeyboardEvent, session: SessionInfo, scope: SessionSelectionScope): void {
