@@ -88,6 +88,8 @@ export class AppNavigationPanel extends LitElement {
   @property({ attribute: false }) onDeleteWorkspace?: (workspace: Workspace) => void | Promise<void>;
   @property({ attribute: false }) onViewWorkspaceRemovalOutput?: (workspace: Workspace) => void;
   @property({ attribute: false }) onStartSession?: () => void | Promise<void>;
+  @property({ attribute: false }) onStartAntigravitySession?: () => void | Promise<void>;
+  @property({ attribute: false }) onResumeSessionInTerminal?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onSelectSession?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onRenameSession?: (session: SessionInfo) => void;
   @property({ attribute: false }) onArchiveSession?: (session: SessionInfo) => void | Promise<void>;
@@ -192,6 +194,8 @@ export class AppNavigationPanel extends LitElement {
     toggleSessions: () => { this.onToggleSessions?.(); },
     archivedCollapsed: () => this.onArchivedCollapsed?.(),
     startSession: () => this.onStartSession?.(),
+    startAntigravitySession: () => this.onStartAntigravitySession?.(),
+    resumeSessionInTerminal: (session: SessionInfo) => this.onResumeSessionInTerminal?.(session),
     selectSession: (session: SessionInfo) => this.onSelectSession?.(session),
     renameSession: (session: SessionInfo) => { this.onRenameSession?.(session); },
     archiveSession: (session: SessionInfo) => this.onArchiveSession?.(session),
@@ -330,6 +334,8 @@ export class AppNavigationPanel extends LitElement {
         .onToggleCollapsed=${this.childCallbacks.toggleSessions}
         .onArchivedCollapsed=${this.childCallbacks.archivedCollapsed}
         .onStart=${this.childCallbacks.startSession}
+        .onStartAntigravity=${this.childCallbacks.startAntigravitySession}
+        .onResumeInTerminal=${this.childCallbacks.resumeSessionInTerminal}
         .onSelect=${this.childCallbacks.selectSession}
         .onRename=${this.onRenameSession === undefined ? undefined : this.childCallbacks.renameSession}
         .onArchive=${this.childCallbacks.archiveSession}

@@ -1,4 +1,4 @@
-import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
+import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBackend, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
 import type { AppState, ClosedExtensionDialog } from "../appState";
 import { NetworkRequestError } from "../api/http";
 import { BrowserErrorReporter, sessionBrowserErrorScope, workspaceBrowserErrorScope, type SessionBrowserErrorOwner } from "../browserErrors";
@@ -303,7 +303,7 @@ export class SessionController {
     await this.clearSessionAfterNavigation(this.navigationSelection());
   }
 
-  async startSession(options?: { updateUrl?: boolean | undefined }) {
+  async startSession(options?: { updateUrl?: boolean | undefined; backend?: SessionBackend | undefined }) {
     await this.beginSessionStart(options)?.completion;
   }
 
@@ -312,7 +312,7 @@ export class SessionController {
    * Returns the selected temporary identity so callers can target UI that
    * belongs to it; `completion` settles when the backend start is reconciled.
    */
-  beginSessionStart(options?: { updateUrl?: boolean | undefined }): { machineId: string; sessionId: string; completion: Promise<void> } | undefined {
+  beginSessionStart(options?: { updateUrl?: boolean | undefined; backend?: SessionBackend | undefined }): { machineId: string; sessionId: string; completion: Promise<void> } | undefined {
     const workspace = this.getState().selectedWorkspace;
     if (!workspace) return undefined;
     const machineId = selectedMachineId(this.getState());
@@ -326,12 +326,12 @@ export class SessionController {
     // publication is part of this operation's setup. The URL guard authorizes
     // published-token handoffs; freshness also protects unpublished starts.
     pending.navigation = this.beginNavigationOperation?.(PENDING_SESSION_START_SCOPE);
-    return { machineId, sessionId: pending.tempId, completion: this.completePendingSessionStart(pending.tempId, workspace.path, machineId) };
+    return { machineId, sessionId: pending.tempId, completion: this.completePendingSessionStart(pending.tempId, workspace.path, machineId, options?.backend) };
   }
 
-  private async completePendingSessionStart(tempId: string, cwd: string, machineId: string): Promise<void> {
+  private async completePendingSessionStart(tempId: string, cwd: string, machineId: string, backend?: SessionBackend): Promise<void> {
     try {
-      const session = await this.api.startSession(cwd, machineId, tempId);
+      const session = await this.api.startSession(cwd, machineId, tempId, backend);
       await this.resolvePendingSessionStart(tempId, session);
     } catch (error) {
       this.failPendingSessionStart(tempId, error);

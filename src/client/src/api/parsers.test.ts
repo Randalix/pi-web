@@ -746,6 +746,18 @@ describe("API parsers", () => {
     expect(() => parseSessionInfo({ id: "s1", path: "", cwd: "/repo", persisted: "yes", created: "now", modified: "now", messageCount: 0, firstMessage: "" })).toThrow("Expected optional boolean field: persisted");
   });
 
+  it("preserves optional session backend and external resume id, staying undefined for older servers", () => {
+    const session = { id: "s1", path: "", cwd: "/repo", created: "now", modified: "now", messageCount: 0, firstMessage: "" };
+    expect(parseSessionInfo({ ...session, backend: "antigravity", externalSessionId: "acp_1.2-x" })).toMatchObject({ backend: "antigravity", externalSessionId: "acp_1.2-x" });
+    expect(parseSessionInfo({ ...session, backend: "claude", externalSessionId: "abc-123" })).toMatchObject({ backend: "claude", externalSessionId: "abc-123" });
+    expect(parseSessionInfo({ ...session, backend: "pi" }).backend).toBe("pi");
+    const legacy = parseSessionInfo(session);
+    expect(legacy).not.toHaveProperty("backend");
+    expect(legacy).not.toHaveProperty("externalSessionId");
+    expect(() => parseSessionInfo({ ...session, backend: "gemini" })).toThrow("backend");
+    expect(() => parseSessionInfo({ ...session, externalSessionId: 7 })).toThrow("externalSessionId");
+  });
+
   it("preserves only positive agent subsession signals and rejects malformed flags", () => {
     const session = { id: "s1", path: "", cwd: "/repo", created: "now", modified: "now", messageCount: 0, firstMessage: "" };
     expect(parseSessionInfo({ ...session, agentSubsession: true }).agentSubsession).toBe(true);
