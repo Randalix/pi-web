@@ -27,6 +27,14 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/load") { send({ jsonrpc: "2.0", id: msg.id, result: {} }); return; }
+  if (msg.method === "session/list") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessions: [
+      { sessionId: "d4663c4d-4d50-4b40-a181-d7dafa821a24", cwd: "/home/joe/wiki/Coding%20Projects", title: "Pi-Web as New UI Basis", updatedAt: "2026-12-07T23:04:58Z" },
+      { sessionId: "95ece02c-a6ec-4bb5-966f-2346f2356f01", cwd: "/tmp%2Fplain", title: "Plain cwd" },
+      { cwd: "/no-session-id" },
+    ] } });
+    return;
+  }
   if (msg.method === "session/set_config_option") { send({ jsonrpc: "2.0", id: msg.id, result: {} }); return; }
   if (msg.method === "session/cancel") {
     const cancelledId = promptId;
@@ -127,6 +135,23 @@ describe("AcpClient against a mock agy acp server", () => {
       client.respondPermission(991, "allow");
       const result = await prompt;
       expect(result.stopReason).toBe("end_turn");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("lists sessions, keeps URL-encoded cwd fields intact, and skips malformed entries", async () => {
+    const { client } = await initialized(process.cwd());
+    try {
+      const sessions = await client.sessionList();
+      expect(sessions).toHaveLength(2);
+      expect(sessions[0]).toEqual({
+        sessionId: "d4663c4d-4d50-4b40-a181-d7dafa821a24",
+        cwd: "/home/joe/wiki/Coding%20Projects",
+        title: "Pi-Web as New UI Basis",
+        updatedAt: "2026-12-07T23:04:58Z",
+      });
+      expect(decodeURIComponent(sessions[0]?.cwd ?? "")).toBe("/home/joe/wiki/Coding Projects");
     } finally {
       await client.close();
     }

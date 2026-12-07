@@ -7,6 +7,7 @@ import type {
   AcpClientLike,
   AcpExitInfo,
   AcpInitializeResult,
+  AcpListedSession,
   AcpPromptResult,
   AcpSessionLoadResult,
   AcpSessionNewResult,
@@ -24,6 +25,9 @@ class FakeAcpClient implements AcpClientLike {
   loadCalls: { cwd: string; sessionId: string }[] = [];
   closed = false;
   promptImpl: ((text: string) => Promise<AcpPromptResult>) | undefined;
+  sessionListImpl: (() => Promise<AcpListedSession[]>) | undefined;
+  /** Emitted as `session/update` notifications during `sessionLoad`, like a real replay. */
+  replayUpdates: Record<string, unknown>[] = [];
 
   private readonly updateHandlers: AcpSessionUpdateHandler[] = [];
   private readonly permissionHandlers: AcpPermissionRequestHandler[] = [];
@@ -43,7 +47,12 @@ class FakeAcpClient implements AcpClientLike {
 
   sessionLoad(cwd: string, sessionId: string): Promise<AcpSessionLoadResult> {
     this.loadCalls.push({ cwd, sessionId });
+    for (const update of this.replayUpdates) this.emitUpdate(update);
     return Promise.resolve({});
+  }
+
+  sessionList(): Promise<AcpListedSession[]> {
+    return this.sessionListImpl === undefined ? Promise.resolve([]) : this.sessionListImpl();
   }
 
   sessionPrompt(_sessionId: string, text: string): Promise<AcpPromptResult> {
@@ -100,7 +109,7 @@ interface CapturedEvent {
   event: SessionUiEvent;
 }
 
-function setup() {
+function setup(options?: { sessionList?: () => Promise<AcpListedSession[]>; replayUpdates?: Record<string, unknown>[] }) {
   const registry = new InMemorySessionBackendRegistry();
   const events: CapturedEvent[] = [];
   const globalEvents: GlobalSessionEvent[] = [];
@@ -121,6 +130,8 @@ function setup() {
     registry,
     clientFactory: () => {
       const client = new FakeAcpClient();
+      if (options?.sessionList !== undefined) client.sessionListImpl = options.sessionList;
+      if (options?.replayUpdates !== undefined) client.replayUpdates = options.replayUpdates;
       clients.push(client);
       return client;
     },
@@ -269,6 +280,104 @@ describe("AntigravitySessionService prompt streaming", () => {
     await waitForIdle(service, session.id);
 
     expect(events.some((captured) => captured.event.type === "session.error" && captured.event.message === "agent exploded")).toBe(true);
+  });
+});
+
+describe("AntigravitySessionService discovery", () => {
+  it("discovers external sessions for the workspace cwd and ignores other cwds", async () => {
+    const { service, registry } = setup({
+      sessionList: () => Promise.resolve([
+        { sessionId: "ext-1", cwd: "/home/joe/wiki/Coding%20Projects", title: "Pi-Web as New UI Basis", updatedAt: "2026-12-07T23:04:58Z" },
+        { sessionId: "ext-2", cwd: "/home/joe/wiki/Coding%20Projects/", title: "Trailing slash" },
+        { sessionId: "ext-3", cwd: "/home/joe/other", title: "Elsewhere" },
+      ]),
+    });
+
+    const sessions = await service.list("/home/joe/wiki/Coding Projects");
+
+    expect(sessions.map((session) => session.id)).toEqual(["ext-1", "ext-2"]);
+    const record = registry.get("ext-1");
+    expect(record?.backend).toBe("antigravity");
+    expect(record?.cwd).toBe("/home/joe/wiki/Coding Projects");
+    expect(record?.externalSessionId).toBe("ext-1");
+    expect(record?.name).toBe("Pi-Web as New UI Basis");
+    expect(record?.modified).toBe("2026-12-07T23:04:58Z");
+  });
+
+  it("refreshes a known external session instead of duplicating it", async () => {
+    let listed: AcpListedSession[] = [{ sessionId: "acp-session-1", cwd: "/tmp/project", title: "Old title", updatedAt: "2026-01-01T00:00:00Z" }];
+    const { service, registry } = setup({ sessionList: () => Promise.resolve(listed) });
+    const session = await service.start("/tmp/project");
+
+    listed = [{ sessionId: "acp-session-1", cwd: "/tmp/project", title: "New title", updatedAt: "2099-01-01T00:00:00Z" }];
+    const sessions = await service.list("/tmp/project");
+
+    expect(sessions).toHaveLength(1);
+    const record = registry.get(session.id);
+    expect(record?.name).toBe("New title");
+    expect(record?.modified).toBe("2099-01-01T00:00:00Z");
+    expect(record?.externalSessionId).toBe("acp-session-1");
+  });
+
+  it("survives sessionList failures and still returns registry sessions", async () => {
+    const { service, clients } = setup({ sessionList: () => Promise.reject(new Error("agy unreachable")) });
+    await service.start("/tmp/project");
+
+    const sessions = await service.list("/tmp/project");
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.externalSessionId).toBe("acp-session-1");
+    // The failed discovery client is closed instead of leaked.
+    expect(clients.at(-1)?.closed).toBe(true);
+  });
+});
+
+describe("AntigravitySessionService history replay", () => {
+  it("loads a discovered session's history via session/load replay", async () => {
+    const { service, clients } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-1", cwd: "/home/joe/wiki/Coding%20Projects" }]),
+      replayUpdates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Remember the codeword ORANGE-19." } },
+        { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Memorizing. " } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+        { sessionUpdate: "tool_call", toolCallId: "call-1", name: "run_command", status: "completed", title: "ls -la", rawInput: { command: "ls -la" }, rawOutput: { output: "file.txt" } },
+        { sessionUpdate: "session_info_update", title: "Remember" },
+      ],
+    });
+    await service.list("/home/joe/wiki/Coding Projects");
+    const ref = { id: "ext-1", cwd: "/home/joe/wiki/Coding Projects" };
+
+    const page = await service.messages(ref);
+
+    expect(page.total).toBe(2);
+    expect(page.messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "Remember the codeword ORANGE-19." }] });
+    expect(page.messages[1]).toMatchObject({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Memorizing. " },
+        { type: "text", text: "OK" },
+        { type: "tool_call", toolCallId: "call-1", toolName: "run_command", status: "completed", title: "ls -la" },
+      ],
+    });
+    expect(clients.at(-1)?.loadCalls).toEqual([{ cwd: "/home/joe/wiki/Coding Projects", sessionId: "ext-1" }]);
+  });
+
+  it("still builds history when the replay ends without a meta-update", async () => {
+    const { service } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-2", cwd: "/tmp/project" }]),
+      replayUpdates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } },
+      ],
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-2", cwd: "/tmp/project" };
+
+    const page = await service.messages(ref);
+
+    expect(page.total).toBe(2);
+    expect(page.messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "hello" }] });
+    expect(page.messages[1]).toMatchObject({ role: "assistant", content: [{ type: "text", text: "hi" }] });
   });
 });
 

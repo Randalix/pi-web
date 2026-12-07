@@ -48,12 +48,13 @@ import {
   AcpClient,
   type AcpClientLike,
   type AcpExitInfo,
+  type AcpListedSession,
   type AcpModelDescriptor,
   type AcpPermissionOption,
   type AcpPermissionRequest,
   type AcpSessionNewResult,
 } from "./acpClient.js";
-import { AcpEventTranslator, type AcpUsageTokens } from "./acpEventTranslator.js";
+import { AcpEventTranslator, AcpHistoryReplay, type AcpUsageTokens } from "./acpEventTranslator.js";
 import type { SessionBackendRecord, SessionBackendRegistryLike } from "./types.js";
 
 export interface AntigravitySessionServiceOptions {
@@ -65,6 +66,8 @@ export interface AntigravitySessionServiceOptions {
   agyArgs?: string[];
   /** Model applied best-effort right after `session/new`. */
   defaultModel?: string;
+  /** Discover the agent's existing sessions for a workspace in `list`; default `true`. */
+  discoverExternalSessions?: boolean;
   /** Builds the ACP client; unit tests substitute fakes. */
   clientFactory?: (options: { cwd: string }) => AcpClientLike;
   now?: () => Date;
@@ -98,10 +101,18 @@ interface AntigravitySessionState {
   pendingAsks: Map<string, PendingAsk>;
   client: AcpClientLike | undefined;
   stopping: boolean;
+  /** Sessions started in this process have nothing to replay; discovered sessions load history lazily. */
+  historyLoaded: boolean;
+  replay: AcpHistoryReplay | undefined;
+  replaySettle: (() => void) | undefined;
 }
 
 const DEFAULT_PROMPT_PAGE_LIMIT = 50;
 const MAX_PROMPT_PAGE_LIMIT = 500;
+/** Reuse the discovery client this long before closing and recreating it. */
+const DISCOVERY_CACHE_TTL_MS = 5_000;
+/** Wait this long for a `session/load` replay when no meta-update ends it. */
+const HISTORY_REPLAY_SETTLE_MS = 500;
 
 /**
  * PI WEB `SessionRouteService` backed by the Antigravity `agy acp` stdio
@@ -116,6 +127,8 @@ const MAX_PROMPT_PAGE_LIMIT = 500;
 export class AntigravitySessionService implements SessionRouteService {
   private readonly options: AntigravitySessionServiceOptions;
   private readonly states = new Map<string, AntigravitySessionState>();
+  private discoveryClient: AcpClientLike | undefined;
+  private discoveryExpiresAt = 0;
 
   constructor(options: AntigravitySessionServiceOptions) {
     this.options = options;
@@ -133,12 +146,14 @@ export class AntigravitySessionService implements SessionRouteService {
     });
     this.states.clear();
     await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
+    await this.closeDiscoveryClient();
   }
 
   // ------------------------------------------------------------ required API
 
-  list(cwd: string): Promise<ClientSession[]> {
-    return Promise.resolve(this.options.registry.listByCwd(cwd, "antigravity").map((record) => toClientSession(record)));
+  async list(cwd: string): Promise<ClientSession[]> {
+    await this.discoverIntoRegistry(cwd);
+    return this.options.registry.listByCwd(cwd, "antigravity").map((record) => toClientSession(record));
   }
 
   async start(cwd: string): Promise<ClientSession> {
@@ -172,9 +187,9 @@ export class AntigravitySessionService implements SessionRouteService {
     return session;
   }
 
-  // oxlint-disable-next-line typescript/require-await -- Promise-shaped route API; validation failures reject rather than throw synchronously.
   async messages(ref: SessionRouteRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
     const state = this.stateFor(ref);
+    if (!state.historyLoaded && state.transcript.length === 0) await this.loadHistory(state);
     const total = state.transcript.length;
     const limit = clampPageLimit(page?.limit);
     const end = page?.before === undefined ? total : Math.min(Math.max(page.before, 0), total);
@@ -256,6 +271,8 @@ export class AntigravitySessionService implements SessionRouteService {
     const state = this.stateFor(ref);
     const record = this.requireRecord(state.id);
     if (record.archived === true) throw new Error("Archived session not found");
+    // A discovered session keeps its remote history; load it before the first live turn.
+    if (!state.historyLoaded && state.transcript.length === 0) await this.loadHistory(state);
     const client = state.client ?? await this.ensureClient(state, true);
 
     const nowIso = this.now().toISOString();
@@ -504,6 +521,67 @@ export class AntigravitySessionService implements SessionRouteService {
     return this.options.now?.() ?? new Date();
   }
 
+  /** Register sessions the agent reports for this workspace; discovery failures never surface. */
+  private async discoverIntoRegistry(cwd: string): Promise<void> {
+    const listed = await this.discoveredSessions(cwd);
+    const nowIso = this.now().toISOString();
+    for (const session of listed) {
+      if (!sameWorkspaceCwd(session.cwd, cwd)) continue;
+      const existing = this.options.registry.listAll("antigravity")
+        .find((record) => record.id === session.sessionId || record.externalSessionId === session.sessionId);
+      if (existing === undefined) {
+        this.options.registry.upsert({
+          id: session.sessionId,
+          backend: "antigravity",
+          cwd,
+          externalSessionId: session.sessionId,
+          ...(session.title === undefined || session.title === "" ? {} : { name: session.title }),
+          created: session.updatedAt ?? nowIso,
+          modified: session.updatedAt ?? nowIso,
+        });
+        continue;
+      }
+      const patch: Partial<Omit<SessionBackendRecord, "id" | "backend">> = {};
+      if (session.updatedAt !== undefined && session.updatedAt > existing.modified) patch.modified = session.updatedAt;
+      if (session.title !== undefined && session.title !== "" && existing.name === undefined) patch.name = session.title;
+      if (Object.keys(patch).length > 0) this.options.registry.update(existing.id, patch);
+    }
+  }
+
+  /** `session/list` results via a short-lived discovery client; any failure yields an empty list. */
+  private async discoveredSessions(cwd: string): Promise<AcpListedSession[]> {
+    if (this.options.discoverExternalSessions === false) return [];
+    const now = Date.now();
+    let client = this.discoveryClient;
+    if (client === undefined || now >= this.discoveryExpiresAt) {
+      await this.closeDiscoveryClient();
+      const candidate = this.createClient(cwd);
+      try {
+        await candidate.initialize();
+      } catch {
+        await candidate.close().catch(() => undefined);
+        return [];
+      }
+      this.discoveryClient = candidate;
+      this.discoveryExpiresAt = now + DISCOVERY_CACHE_TTL_MS;
+      client = candidate;
+    }
+    if (client.sessionList === undefined) return [];
+    try {
+      return await client.sessionList();
+    } catch {
+      await this.closeDiscoveryClient();
+      return [];
+    }
+  }
+
+  private async closeDiscoveryClient(): Promise<void> {
+    const client = this.discoveryClient;
+    this.discoveryClient = undefined;
+    this.discoveryExpiresAt = 0;
+    if (client !== undefined) await client.close().catch(() => undefined);
+  }
+
   private createClient(cwd: string, sessionId?: string): AcpClientLike {
     if (this.options.clientFactory !== undefined) return this.options.clientFactory({ cwd });
     return new AcpClient({
@@ -541,6 +619,9 @@ export class AntigravitySessionService implements SessionRouteService {
       pendingAsks: new Map(),
       client: undefined,
       stopping: false,
+      historyLoaded: created !== undefined,
+      replay: undefined,
+      replaySettle: undefined,
     };
     this.states.set(record.id, state);
     return state;
@@ -571,6 +652,45 @@ export class AntigravitySessionService implements SessionRouteService {
     });
     client.onExit((info) => {
       this.handleClientExit(state, client, info);
+    });
+  }
+
+  /** Load a discovered session's history once, via `session/load` replay. Failures leave it empty. */
+  private async loadHistory(state: AntigravitySessionState): Promise<void> {
+    state.historyLoaded = true;
+    const replay = new AcpHistoryReplay();
+    state.replay = replay;
+    try {
+      await this.ensureClient(state, true);
+    } catch {
+      // History stays empty when the agent cannot be reached; the session still works.
+      state.replay = undefined;
+      return;
+    }
+    // Updates may already have arrived (and ended the replay) during `session/load`.
+    if (!replay.ended) await this.collectReplay(state);
+    state.replay = undefined;
+    state.replaySettle = undefined;
+    const messages = replay.finish();
+    if (messages.length === 0) return;
+    state.transcript.push(...messages);
+    const record = this.options.registry.get(state.id);
+    if (record !== undefined) {
+      this.options.registry.update(state.id, { messageCount: (record.messageCount ?? 0) + messages.length });
+    }
+  }
+
+  /** Wait for the replay end signal or the settle timeout, whichever comes first. */
+  private collectReplay(state: AntigravitySessionState): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        state.replaySettle = undefined;
+        resolve();
+      }, HISTORY_REPLAY_SETTLE_MS);
+      state.replaySettle = () => {
+        clearTimeout(timer);
+        resolve();
+      };
     });
   }
 
@@ -626,6 +746,16 @@ export class AntigravitySessionService implements SessionRouteService {
   }
 
   private handleSessionUpdate(state: AntigravitySessionState, update: Record<string, unknown>): void {
+    const replay = state.replay;
+    if (replay !== undefined) {
+      if (replay.handle(update)) {
+        state.replay = undefined;
+        const settle = state.replaySettle;
+        state.replaySettle = undefined;
+        settle?.();
+      }
+      return;
+    }
     const translation = state.translator.handleUpdate(update);
     for (const event of translation.events) this.options.eventHub.publish(state.id, event);
     if (translation.usage !== undefined) {
@@ -810,4 +940,21 @@ function formatAskAnswers(questions: unknown[], submission: AskUserSubmission): 
 function clampPageLimit(limit: number | undefined): number {
   if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return DEFAULT_PROMPT_PAGE_LIMIT;
   return Math.min(Math.floor(limit), MAX_PROMPT_PAGE_LIMIT);
+}
+
+/** `session/list` may URL-encode `cwd`; decode defensively and ignore trailing slashes. */
+function sameWorkspaceCwd(listed: string, workspace: string): boolean {
+  return stripTrailingSlash(decodeURIComponentSafe(listed)) === stripTrailingSlash(workspace);
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function stripTrailingSlash(value: string): string {
+  return value.length > 1 ? value.replace(/\/+$/, "") : value;
 }

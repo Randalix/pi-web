@@ -71,6 +71,14 @@ export interface AcpSessionNewResult {
 
 export type AcpSessionLoadResult = Record<string, unknown>;
 
+/** One session the agent reports for `session/list`; `cwd` may arrive URL-encoded. */
+export interface AcpListedSession {
+  sessionId: string;
+  cwd: string;
+  title?: string;
+  updatedAt?: string;
+}
+
 export interface AcpPromptResult {
   stopReason?: string;
   usage?: unknown;
@@ -89,6 +97,8 @@ export interface AcpClientLike {
   initialize(): Promise<AcpInitializeResult>;
   sessionNew(cwd: string): Promise<AcpSessionNewResult>;
   sessionLoad(cwd: string, sessionId: string): Promise<AcpSessionLoadResult>;
+  /** Sessions the agent knows about; optional because not every fake or agent build supports `session/list`. */
+  sessionList?(): Promise<AcpListedSession[]>;
   sessionPrompt(sessionId: string, text: string): Promise<AcpPromptResult>;
   /** Fire-and-forget `session/cancel` notification; the prompt result arrives as `stopReason: "cancelled"`. */
   sessionCancel(sessionId: string): void;
@@ -193,6 +203,27 @@ export class AcpClient implements AcpClientLike {
   async sessionLoad(cwd: string, sessionId: string): Promise<AcpSessionLoadResult> {
     const result = await this.request("session/load", { cwd, sessionId });
     return isRecord(result) ? result : {};
+  }
+
+  async sessionList(): Promise<AcpListedSession[]> {
+    const result = await this.request("session/list", {});
+    if (!isRecord(result) || !Array.isArray(result["sessions"])) return [];
+    const sessions: AcpListedSession[] = [];
+    for (const entry of result["sessions"]) {
+      if (!isRecord(entry)) continue;
+      const sessionId = entry["sessionId"];
+      const cwd = entry["cwd"];
+      if (typeof sessionId !== "string" || sessionId === "" || typeof cwd !== "string") continue;
+      const title = typeof entry["title"] === "string" ? entry["title"] : undefined;
+      const updatedAt = typeof entry["updatedAt"] === "string" ? entry["updatedAt"] : undefined;
+      sessions.push({
+        sessionId,
+        cwd,
+        ...(title === undefined ? {} : { title }),
+        ...(updatedAt === undefined ? {} : { updatedAt }),
+      });
+    }
+    return sessions;
   }
 
   async sessionPrompt(sessionId: string, text: string): Promise<AcpPromptResult> {

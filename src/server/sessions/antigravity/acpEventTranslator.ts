@@ -25,6 +25,134 @@ export interface AcpUpdateTranslation {
 const ASK_QUESTION_TOOL = "ask_question";
 
 /**
+ * Accumulates one `session/load` history replay into ordered user/assistant
+ * messages, including tool-call blocks. `session/load` delivers the history
+ * as `session/update` notifications; the trailing meta updates
+ * (`available_commands_update`, `usage_update`, `session_info_update`) mark
+ * its end. Like the translator, this class keeps no I/O and no timers.
+ */
+export class AcpHistoryReplay {
+  private readonly messages: Record<string, unknown>[] = [];
+  private userParts: string[] = [];
+  private blocks: Record<string, unknown>[] = [];
+  private readonly toolBlocks = new Map<string, Record<string, unknown>>();
+  private replayEnded = false;
+
+  /** Whether a meta-update has ended the replay. */
+  get ended(): boolean {
+    return this.replayEnded;
+  }
+
+  /** Feed one replay update; returns true when a meta-update marks the replay end. */
+  handle(update: unknown): boolean {
+    if (!isRecord(update)) return false;
+    const kind = typeof update["sessionUpdate"] === "string" ? update["sessionUpdate"] : "";
+    switch (kind) {
+      case "user_message_chunk": {
+        this.flushAssistant();
+        const text = extractChunkText(update["content"]);
+        if (text !== "") this.userParts.push(text);
+        return false;
+      }
+      case "agent_message_chunk": {
+        this.flushUser();
+        this.appendTextBlock("text", extractChunkText(update["content"]));
+        return false;
+      }
+      case "agent_thought_chunk": {
+        this.flushUser();
+        this.appendTextBlock("thinking", extractChunkText(update["content"]));
+        return false;
+      }
+      case "tool_call": {
+        this.flushUser();
+        this.trackToolCall(update);
+        return false;
+      }
+      case "tool_call_update": {
+        this.applyToolCallUpdate(update);
+        return false;
+      }
+      case "available_commands_update":
+      case "usage_update":
+      case "session_info_update": {
+        this.replayEnded = true;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** Messages accumulated so far; flushes the open message into the list. */
+  finish(): Record<string, unknown>[] {
+    this.flushUser();
+    this.flushAssistant();
+    return [...this.messages];
+  }
+
+  private flushUser(): void {
+    if (this.userParts.length === 0) return;
+    const text = this.userParts.join("");
+    this.userParts = [];
+    this.messages.push({ role: "user", content: [{ type: "text", text }] });
+  }
+
+  private flushAssistant(): void {
+    if (this.blocks.length === 0) return;
+    this.messages.push({ role: "assistant", content: [...this.blocks] });
+    this.blocks = [];
+    this.toolBlocks.clear();
+  }
+
+  /** Append replay text, merging into the previous block of the same channel. */
+  private appendTextBlock(channel: "text" | "thinking", text: string): void {
+    if (text === "") return;
+    const field = channel === "text" ? "text" : "thinking";
+    const last = this.blocks.at(-1);
+    if (last !== undefined) {
+      const previous = last["type"] === channel ? last[field] : undefined;
+      if (typeof previous === "string") {
+        last[field] = previous + text;
+        return;
+      }
+    }
+    this.blocks.push({ type: channel, [field]: text });
+  }
+
+  private trackToolCall(update: Record<string, unknown>): void {
+    const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : undefined;
+    if (toolCallId === undefined) return;
+    const toolName = typeof update["name"] === "string" ? update["name"] : "tool";
+    const title = typeof update["title"] === "string" ? update["title"] : undefined;
+    const args = isRecord(update["args"]) || Array.isArray(update["args"]) ? update["args"] : update["rawInput"];
+    const block: Record<string, unknown> = {
+      type: "tool_call",
+      toolCallId,
+      toolName,
+      status: typeof update["status"] === "string" ? update["status"] : "pending",
+      ...(title === undefined ? {} : { title }),
+      ...(args === undefined ? {} : { args }),
+    };
+    this.blocks.push(block);
+    this.toolBlocks.set(toolCallId, block);
+  }
+
+  private applyToolCallUpdate(update: Record<string, unknown>): void {
+    const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : undefined;
+    if (toolCallId === undefined) return;
+    const block = this.toolBlocks.get(toolCallId);
+    if (block === undefined) return;
+    const status = typeof update["status"] === "string" ? update["status"] : undefined;
+    if (status !== undefined) block["status"] = status;
+    const { text, content, details } = extractToolOutput(update);
+    if (text !== "") block["text"] = text;
+    if (content !== undefined) block["content"] = content;
+    if (details !== undefined) block["details"] = details;
+  }
+}
+
+/**
  * Pure translation from ACP `session/update` payloads to PI WEB
  * `SessionUiEvent` bodies, plus accumulation of the in-flight assistant
  * stream for `streamSnapshot` and the final `message.end` payload.
@@ -44,6 +172,9 @@ export class AcpEventTranslator {
     if (!isRecord(update)) return { events: [] };
     const kind = typeof update["sessionUpdate"] === "string" ? update["sessionUpdate"] : "";
     switch (kind) {
+      case "user_message_chunk":
+        // Live turns never replay user chunks; the service appends user messages itself.
+        return { events: [] };
       case "agent_message_chunk":
         return this.handleMessageChunk(update, "text");
       case "agent_thought_chunk":
