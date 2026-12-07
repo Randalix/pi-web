@@ -702,8 +702,14 @@ export interface SessionNotificationSummaryEvent {
   summary: SessionNotificationSummary;
 }
 
+export type SessionBackend = "pi" | "antigravity" | "claude";
+
 export interface SessionInfo extends SessionRef {
   path: string;
+  /** Which agent backend owns this session (absent or "pi" = Pi SDK). */
+  backend?: SessionBackend;
+  /** External CLI/ACP conversation ID for terminal escape-hatch resume. */
+  externalSessionId?: string;
   /** Session yielded for human input; any new agent run clears this state. */
   interventionRequired?: boolean;
   /** Only true for positively verified tracked agent subsessions; absent otherwise. */
