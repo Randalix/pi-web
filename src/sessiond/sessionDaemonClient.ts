@@ -21,8 +21,8 @@ export interface SessionDaemonClientOptions {
 
 export interface SessionDaemonRequestOptions {
   signal?: AbortSignal;
-  /** Selected stream request headers only; never arbitrary browser headers. */
-  headers?: { range?: string };
+  /** Selected request headers only; never arbitrary browser headers. */
+  headers?: { range?: string; xPiWebSessionId?: string };
   timeoutMs?: number;
 }
 
@@ -57,10 +57,12 @@ export class SessionDaemonClient {
     options: SessionDaemonRequestOptions = {},
   ): Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
+    const sessionId = options.headers?.xPiWebSessionId;
+    if (sessionId !== undefined) validateSessionIdHeaderValue(sessionId);
     if (this.baseUrl !== undefined && this.baseUrl !== "") {
-      return this.requestUrl(method, daemonUrl(path, this.baseUrl), payload, options.signal);
+      return this.requestUrl(method, daemonUrl(path, this.baseUrl), payload, options.signal, sessionId);
     }
-    return this.requestSocket(method, path, payload, options.signal);
+    return this.requestSocket(method, path, payload, options.signal, sessionId);
   }
 
   /** Stream binary resources without UTF-8 decoding or buffering the response. */
@@ -111,16 +113,17 @@ export class SessionDaemonClient {
     return new WebSocket(`ws+unix:${this.socketPath}:${url.pathname}${url.search}`, wsOptions);
   }
 
-  private async requestUrl(method: string, url: URL, payload?: string, signal?: AbortSignal) {
+  private async requestUrl(method: string, url: URL, payload?: string, signal?: AbortSignal, sessionId?: string) {
     const headers = daemonRequestIdHeaders();
+    const requestHeaders = sessionId === undefined ? headers : { ...headers, "x-pi-web-session-id": sessionId };
     const init: RequestInit = { method, ...(signal === undefined ? {} : { signal }) };
     // Fetch preserves custom headers across redirects. Never send the ID to a second hop.
-    if (headers !== undefined) {
-      init.headers = headers;
+    if (requestHeaders !== undefined) {
+      init.headers = requestHeaders;
       init.redirect = "manual";
     }
     if (payload !== undefined && payload !== "") {
-      init.headers = { ...headers, "content-type": "application/json" };
+      init.headers = { ...requestHeaders, "content-type": "application/json" };
       init.body = payload;
     }
     const response = await fetch(url, init);
@@ -131,7 +134,7 @@ export class SessionDaemonClient {
     };
   }
 
-  private requestSocket(method: string, path: string, payload?: string, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
+  private requestSocket(method: string, path: string, payload?: string, signal?: AbortSignal, sessionId?: string): Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
     return new Promise((resolve, reject) => {
       const request = http.request(
         {
@@ -141,6 +144,7 @@ export class SessionDaemonClient {
           ...(signal === undefined ? {} : { signal }),
           headers: {
             ...daemonRequestIdHeaders(),
+            ...(sessionId === undefined ? {} : { "x-pi-web-session-id": sessionId }),
             ...(payload === undefined || payload === "" ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
           },
         },
@@ -205,6 +209,20 @@ export async function getSessionDaemonActiveAgentProfile(client: SessionDaemonRe
     return { status: "invalid", error: "session daemon active agent profile was not valid for this host" };
   }
   return { status: "available", profile: runtime.activeAgentProfile };
+}
+
+const SESSION_ID_HEADER_MAX_LENGTH = 512;
+
+/**
+ * Defense in depth for the one caller-controlled header the proxy may add:
+ * the value already arrived as a parsed HTTP header, so CR/LF cannot occur
+ * in practice; the bound keeps a malformed caller from smuggling oversized
+ * or folded values into the daemon hop.
+ */
+function validateSessionIdHeaderValue(sessionId: string): void {
+  if (sessionId === "" || sessionId.length > SESSION_ID_HEADER_MAX_LENGTH || /[\r\n]/u.test(sessionId)) {
+    throw new Error("Invalid X-Pi-Web-Session-Id header value");
+  }
 }
 
 function errorMessage(error: unknown): string {

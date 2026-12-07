@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { runAgentCli } from "../../../../scripts/pi-web-agent.mjs";
 
@@ -237,7 +242,7 @@ describe("pi-web-agent spawn", () => {
 
 describe("pi-web-agent archiv", () => {
   it("forwards query parameters encoded and omits unset filters", async () => {
-    const h = harness({ responder: () => ({ payload: { messages: [{ from: "a", to: "b", text: "hi", createdAt: "now" }] } }) });
+    const h = harness({ responder: () => ({ payload: { entries: [{ from: "a", to: "b", text: "hi", createdAt: "now" }] } }) });
     expect(await h.run(["archiv", "--q", "hello world", "--from", "sender-1", "--to", "me-1", "--since", "2026-12-01T00:00:00Z", "--limit", "5"])).toBe(0);
     const params = new URL(h.calls[0]?.url ?? "").searchParams;
     expect(Object.fromEntries(params)).toEqual({ q: "hello world", from: "sender-1", to: "me-1", since: "2026-12-01T00:00:00Z", limit: "5" });
@@ -245,10 +250,40 @@ describe("pi-web-agent archiv", () => {
   });
 
   it("reports an empty archive match", async () => {
-    const h = harness({ responder: () => ({ payload: { messages: [] } }) });
+    const h = harness({ responder: () => ({ payload: { entries: [] } }) });
     expect(await h.run(["archiv"])).toBe(0);
     expect(h.calls[0]?.url).toBe("http://127.0.0.1:8504/api/mailbox/archive");
     expect(h.out()).toContain("No archived messages matched.");
+  });
+});
+
+describe("pi-web-agent direct invocation", () => {
+  const scriptPath = fileURLToPath(new URL("../../../../scripts/pi-web-agent.mjs", import.meta.url));
+
+  function spawnCli(argv: string[]): { status: number | null; stdout: string } {
+    const result = spawnSync(process.execPath, argv, { encoding: "utf8" });
+    return { status: result.status, stdout: result.stdout };
+  }
+
+  it("runs when invoked directly by path", () => {
+    const result = spawnCli([scriptPath, "--help"]);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("Usage: pi-web-agent");
+  });
+
+  it("runs when invoked through a PATH-style symlink", () => {
+    // The live failure: argv[1] is the link while import.meta.url is the
+    // resolved target, so a plain resolve() comparison never matched.
+    const dir = mkdtempSync(join(tmpdir(), "pi-web-agent-symlink-"));
+    const link = join(dir, "pi-web-agent");
+    symlinkSync(scriptPath, link);
+    try {
+      const result = spawnCli([link, "--help"]);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("Usage: pi-web-agent");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

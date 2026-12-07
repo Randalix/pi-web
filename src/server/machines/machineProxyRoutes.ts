@@ -95,6 +95,7 @@ export function registerMachineProxyRoutes(
             request.url,
             request.body,
             request.headers["content-type"],
+            request.headers["x-pi-web-session-id"],
             reply,
             cancellation?.signal,
           );
@@ -152,6 +153,7 @@ async function proxyHttpRequest(
   requestUrl: string,
   body: unknown,
   contentType: string | string[] | undefined,
+  sessionSenderId: string | string[] | undefined,
   reply: FastifyReply,
   signal?: AbortSignal,
 ): Promise<FastifyReply> {
@@ -201,7 +203,7 @@ async function proxyHttpRequest(
     const responseBodyLimit = preview === undefined ? spec.responseBodyLimit : preview.responseBodyLimit;
 
     const startedAt = Date.now();
-    const requestOptions = proxyRequestOptions(spec, body, contentType, signal);
+    const requestOptions = proxyRequestOptions(spec, body, contentType, signal, sessionSenderId);
     const upstream = requestOptions === undefined
       ? await client.request(method, remotePath, body)
       : await client.request(method, remotePath, body, requestOptions);
@@ -418,6 +420,7 @@ function proxyRequestOptions(
   body: unknown,
   contentType: string | string[] | undefined,
   signal?: AbortSignal,
+  sessionSenderId?: string | string[],
 ): MachineRequestOptions | undefined {
   const options: MachineRequestOptions = {};
   if (spec.timeoutMs !== undefined) options.timeoutMs = spec.timeoutMs;
@@ -426,6 +429,10 @@ function proxyRequestOptions(
     const value = firstHeaderValue(contentType);
     if (value !== undefined && value !== "") options.contentType = value;
   }
+  // Mailbox sender identity survives the fleet hop; the remote web process
+  // forwards it onward to its own session daemon the same way.
+  const senderId = firstHeaderValue(sessionSenderId);
+  if (senderId !== undefined && senderId !== "") options.sessionSenderId = senderId;
   return Object.keys(options).length === 0 ? undefined : options;
 }
 

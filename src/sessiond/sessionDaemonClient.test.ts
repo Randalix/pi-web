@@ -113,6 +113,63 @@ describe("SessionDaemonClient transport configuration", () => {
       }
     }
   });
+
+  it("forwards the selected session sender header over the URL hop", async () => {
+    const seen: (string | undefined)[] = [];
+    const server = createServer((request, reply) => {
+      const sender = request.headers["x-pi-web-session-id"];
+      seen.push(Array.isArray(sender) ? undefined : sender);
+      reply.writeHead(201, { "content-type": "application/json" });
+      reply.end("{}");
+    });
+    try {
+      await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Expected TCP listener");
+      const client = new SessionDaemonClient({ baseUrl: `http://127.0.0.1:${String(address.port)}/` });
+      await client.request("POST", "/mailbox/target-1/post", { text: "hi" }, { headers: { xPiWebSessionId: "me-1" } });
+      await client.request("GET", "/mailbox/summary");
+      expect(seen).toEqual(["me-1", undefined]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => { server.close((error) => { if (error === undefined) resolve(); else reject(error); }); });
+    }
+  });
+
+  it("forwards the selected session sender header over the socket hop", async () => {
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\pi-client-${randomUUID()}`
+      : join(tmpdir(), `${randomUUID()}.sock`);
+    const seen: (string | undefined)[] = [];
+    const server = createServer((request, reply) => {
+      const sender = request.headers["x-pi-web-session-id"];
+      seen.push(Array.isArray(sender) ? undefined : sender);
+      reply.writeHead(201, { "content-type": "application/json" });
+      reply.end("{}");
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, resolve);
+      });
+      const client = new SessionDaemonClient({ socketPath });
+      await client.request("POST", "/mailbox/target-1/post", { text: "hi" }, { headers: { xPiWebSessionId: "me-1" } });
+      expect(seen).toEqual(["me-1"]);
+    } finally {
+      if (server.listening) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => { server.close((error) => { if (error === undefined) resolve(); else reject(error); }); });
+      }
+    }
+  });
+
+  it("rejects malformed session sender header values before any hop", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("ok"));
+    const client = new SessionDaemonClient({ baseUrl: "http://127.0.0.1:8510/" });
+    await expect(client.request("GET", "/runtime", undefined, { headers: { xPiWebSessionId: "me\r\n-injected: 1" } })).rejects.toThrow("X-Pi-Web-Session-Id");
+    await expect(client.request("GET", "/runtime", undefined, { headers: { xPiWebSessionId: "" } })).rejects.toThrow("X-Pi-Web-Session-Id");
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("SessionDaemonClient active agent profile protocol", () => {

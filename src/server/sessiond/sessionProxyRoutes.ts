@@ -27,14 +27,19 @@ export function registerSessionProxyRoutes(
   daemon: SessionProxyDaemon = new SessionDaemonClient(),
   prefix = "/api",
 ): void {
-  const proxy = async (request: { method: string; url: string; body?: unknown }, reply: FastifyReply, cancellation?: ReturnType<typeof requestCancellation>) => {
+  const proxy = async (request: { method: string; url: string; body?: unknown; headers?: Record<string, string | string[] | undefined> }, reply: FastifyReply, cancellation?: ReturnType<typeof requestCancellation>) => {
     try {
       let upstream;
       const path = stripPrefix(request.url, prefix);
+      // The mailbox sender identity travels as a request header; it is the
+      // only caller-controlled header forwarded, and the daemon client
+      // validates its shape before it reaches the daemon hop.
+      const senderSessionId = senderSessionIdHeader(request.headers);
+      const forwarded = senderSessionId === undefined ? undefined : { headers: { xPiWebSessionId: senderSessionId } };
       try {
         upstream = cancellation === undefined
-          ? await daemon.request(request.method, path, request.body)
-          : await daemon.request(request.method, path, request.body, { signal: cancellation.signal });
+          ? await daemon.request(request.method, path, request.body, forwarded)
+          : await daemon.request(request.method, path, request.body, { ...forwarded, signal: cancellation.signal });
       } catch (error) {
         logDaemonRequestFailure(reply.request, error, cancellation?.signal);
         requestFailed(reply, error);
@@ -165,6 +170,12 @@ export function registerSessionProxyRoutes(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function senderSessionIdHeader(headers: Record<string, string | string[] | undefined> | undefined): string | undefined {
+  const value = headers?.["x-pi-web-session-id"];
+  const first = Array.isArray(value) ? value[0] : value;
+  return first === undefined || first === "" ? undefined : first;
 }
 
 function stripPrefix(url: string, prefix: string): string {

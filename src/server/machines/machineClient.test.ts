@@ -34,6 +34,34 @@ describe("RemoteMachineClient", () => {
     expect(init.body).toBe(JSON.stringify({ cwd: "/repo" }));
   });
 
+  it("forwards the mailbox sender identity as X-Pi-Web-Session-Id", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(new Response("ok", { status: 200 })));
+    const client = new RemoteMachineClient({ baseUrl: "https://remote.example.test/" }, fetchImpl);
+
+    await client.request("POST", "/api/mailbox/target-1/post", { text: "hi" }, { sessionSenderId: "me-1" });
+
+    const { init } = onlyFetchCall(fetchImpl);
+    expect(new Headers(init.headers).get("x-pi-web-session-id")).toBe("me-1");
+  });
+
+  it("omits the sender header when no session sender id is given", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(new Response("ok", { status: 200 })));
+    const client = new RemoteMachineClient({ baseUrl: "https://remote.example.test/" }, fetchImpl);
+
+    await client.request("GET", "/api/mailbox/summary");
+
+    const { init } = onlyFetchCall(fetchImpl);
+    expect(new Headers(init.headers).has("x-pi-web-session-id")).toBe(false);
+  });
+
+  it("rejects malformed mailbox sender identity values", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(new Response("ok", { status: 200 })));
+    const client = new RemoteMachineClient({ baseUrl: "https://remote.example.test/" }, fetchImpl);
+
+    await expect(client.request("POST", "/api/mailbox/target-1/post", { text: "hi" }, { sessionSenderId: "me\r\n-injected: 1" })).rejects.toThrow("X-Pi-Web-Session-Id");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("propagates caller cancellation into the remote fetch", async () => {
     let fetchSignal: AbortSignal | null | undefined;
     const fetchImpl = vi.fn<typeof fetch>((_input, init) => {

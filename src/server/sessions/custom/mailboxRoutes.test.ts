@@ -67,9 +67,12 @@ describe("GET /api/mailbox/:sessionId/inbox", () => {
   it("roundtrips post → inbox → ack", async () => {
     await app.inject({ method: "POST", url: "/api/mailbox/s1/post", headers: SENDER, payload: { text: "one" } });
     const inbox = await app.inject({ method: "GET", url: "/api/mailbox/s1/inbox" });
-    const body = inbox.json<{ messages?: { id?: string }[]; unseenBefore?: number }>();
+    const body = inbox.json<{ messages?: { id?: string }[]; unseenBefore?: number; pending?: number; unseen?: number }>();
     expect(body.messages).toHaveLength(1);
     expect(body.unseenBefore).toBe(1);
+    // Receiver reads hand out and mark everything: nothing stays unseen.
+    expect(body.pending).toBe(1);
+    expect(body.unseen).toBe(0);
 
     const second = await app.inject({ method: "GET", url: "/api/mailbox/s1/inbox" });
     expect((second.json<{ unseenBefore?: number }>()).unseenBefore).toBe(0);
@@ -84,9 +87,14 @@ describe("GET /api/mailbox/:sessionId/inbox", () => {
   it("peek does not consume unseen state", async () => {
     await app.inject({ method: "POST", url: "/api/mailbox/s1/post", headers: SENDER, payload: { text: "one" } });
     const peek = await app.inject({ method: "GET", url: "/api/mailbox/s1/inbox?peek=1" });
-    expect((peek.json<{ unseenBefore?: number }>()).unseenBefore).toBe(1);
+    const peekBody = peek.json<{ unseenBefore?: number; pending?: number; unseen?: number }>();
+    expect(peekBody.unseenBefore).toBe(1);
+    // A peek changes nothing, so the reported unseen count stays as found.
+    expect(peekBody.pending).toBe(1);
+    expect(peekBody.unseen).toBe(1);
     const real = await app.inject({ method: "GET", url: "/api/mailbox/s1/inbox" });
     expect((real.json<{ unseenBefore?: number }>()).unseenBefore).toBe(1);
+    expect((real.json<{ unseen?: number }>()).unseen).toBe(0);
   });
 
   it("long-poll wakes as soon as a post lands", async () => {

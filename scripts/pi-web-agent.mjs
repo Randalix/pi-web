@@ -9,6 +9,7 @@
 //                       used as default recipient for inbox/ack (--session overrides)
 //   PI_WEB_SESSION_CWD  default workspace for ls/spawn (fallback: process.cwd())
 
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -262,7 +263,8 @@ export async function runAgentCli(argv, deps = {}) {
       const archived = await request("GET", `/api/mailbox/archive${query === "" ? "" : `?${query}`}`);
       if (archived.error !== undefined) return fail(archived.error);
       if (json) { print(JSON.stringify(archived.payload ?? {}, null, 2)); return 0; }
-      const messages = Array.isArray(archived.payload) ? archived.payload : archived.payload?.["messages"] ?? [];
+      // The archive route answers with `entries`; accept a bare array for robustness.
+      const messages = Array.isArray(archived.payload) ? archived.payload : archived.payload?.["entries"] ?? [];
       if (messages.length === 0) { print("No archived messages matched."); return 0; }
       for (const message of messages) {
         print(`[${String(message["from"] ?? "?")} → ${String(message["to"] ?? "?")}] ${String(message["createdAt"] ?? message["date"] ?? "")} ${String(message["text"] ?? "")}`);
@@ -274,8 +276,19 @@ export async function runAgentCli(argv, deps = {}) {
   }
 }
 
+/**
+ * Compare on real paths: when the CLI runs through a symlink on PATH
+ * (e.g. ~/.local/bin/pi-web-agent), argv[1] is the link while import.meta.url
+ * is already the resolved target. realpathSync normalizes both sides; a path
+ * that cannot be resolved (deleted, exotic filesystem) falls back to resolve().
+ */
+function realOrResolved(path) {
+  try { return realpathSync(path); }
+  catch { return resolve(path); }
+}
+
 const invokedDirectly = process.argv[1] !== undefined
-  && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  && realOrResolved(process.argv[1]) === realOrResolved(fileURLToPath(import.meta.url));
 if (invokedDirectly) {
   runAgentCli(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

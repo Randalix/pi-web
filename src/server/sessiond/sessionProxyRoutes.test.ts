@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerSessionProxyRoutes } from "./sessionProxyRoutes";
 import { PI_WEB_CAPABILITIES } from "../../shared/capabilities.js";
+import type { SessionDaemonRequestOptions } from "../../sessiond/sessionDaemonClient.js";
 
 let app: FastifyInstance;
 let daemon: FakeSessionDaemon;
@@ -54,6 +55,23 @@ describe.each(["/api", "/api/machines/local"])("project mutation proxy at %s", (
     daemon.failWith(new Error("connection refused"));
     const response = await app.inject({ method: "POST", url: `${prefix}/projects`, payload: { path: "/repo" } });
     expect(response.statusCode).toBe(502);
+  });
+});
+
+describe("mailbox sender identity forwarding", () => {
+  it("forwards X-Pi-Web-Session-Id from the caller to the daemon hop", async () => {
+    daemon.respondWith({ statusCode: 201, headers: { "content-type": "application/json" }, body: JSON.stringify({ posted: "m1", nudge: true }) });
+    const response = await app.inject({ method: "POST", url: "/api/mailbox/target-1/post", headers: { "x-pi-web-session-id": "me-1" }, payload: { text: "hi" } });
+    expect(response.statusCode).toBe(201);
+    expect(daemon.requests).toHaveLength(1);
+    expect(daemon.requests[0]).toMatchObject({ method: "POST", path: "/mailbox/target-1/post", senderSessionId: "me-1" });
+  });
+
+  it("forwards no sender options when the caller sends no session header", async () => {
+    daemon.respondWith({ statusCode: 201, headers: { "content-type": "application/json" }, body: JSON.stringify({ posted: "m1", nudge: true }) });
+    const response = await app.inject({ method: "POST", url: "/api/mailbox/target-1/post", payload: { text: "hi" } });
+    expect(response.statusCode).toBe(201);
+    expect(daemon.requests[0]?.senderSessionId).toBeUndefined();
   });
 });
 
@@ -398,7 +416,8 @@ interface FakeSessionDaemonResponse {
 }
 
 class FakeSessionDaemon {
-  readonly requests: { method: string; path: string; body: unknown }[] = [];
+  /** Only the forwarded mailbox sender header is recorded; other options (signal, ...) stay unrecorded so exact request assertions keep their shape. */
+  readonly requests: { method: string; path: string; body: unknown; senderSessionId?: string }[] = [];
   readonly websocketPaths: string[] = [];
   private readonly queuedResponses: (FakeSessionDaemonResponse | Error)[] = [];
   private readonly sockets = new Set<WebSocket>();
@@ -424,8 +443,9 @@ class FakeSessionDaemon {
     this.queuedResponses.push(error);
   }
 
-  request(method: string, path: string, body?: unknown) {
-    this.requests.push({ method, path, body });
+  request(method: string, path: string, body?: unknown, options?: SessionDaemonRequestOptions) {
+    const senderSessionId = options?.headers?.xPiWebSessionId;
+    this.requests.push(senderSessionId === undefined ? { method, path, body } : { method, path, body, senderSessionId });
     const response = this.takeResponse();
     return Promise.resolve({ ...response, body: response.body.toString() });
   }

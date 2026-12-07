@@ -84,7 +84,15 @@ export function registerMailboxRoutes(app: FastifyInstance, mailbox: Pick<Mailbo
       }
       mailbox.setWaiting(sessionId, null);
     }
-    return { messages: result.messages, unseenBefore: result.unseenBefore };
+    // `pending`/`unseen` mirror the summary vocabulary so one inbox answer is
+    // self-describing: `unseen` counts what stays unseen after this operation
+    // (a receiver read marks everything it handed out; a peek changes nothing).
+    return {
+      messages: result.messages,
+      unseenBefore: result.unseenBefore,
+      pending: result.messages.length,
+      unseen: peek ? result.unseenBefore : 0,
+    };
   });
 
   app.post<{ Params: { sessionId: string }; Body: AckBody | undefined }>(`${prefix}/mailbox/:sessionId/ack`, async (request, reply) => {

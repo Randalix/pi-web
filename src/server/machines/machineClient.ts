@@ -19,6 +19,8 @@ export interface MachineRequestOptions {
   contentType?: string;
   signal?: AbortSignal;
   range?: string;
+  /** Cross-agent mailbox sender identity; forwarded as X-Pi-Web-Session-Id. */
+  sessionSenderId?: string;
   /** Resource-only: retain caller cancellation and a deadline through body close. */
   streamLifetimeMs?: number;
 }
@@ -145,6 +147,12 @@ export class RemoteMachineClient implements MachineClient {
     if (options.range !== undefined) {
       if (options.range.length > 256 || /[\r\n]/u.test(options.range)) throw new Error("Invalid resource Range header");
       headers.set("range", options.range);
+    }
+    if (options.sessionSenderId !== undefined) {
+      if (options.sessionSenderId === "" || options.sessionSenderId.length > 512 || /[\r\n]/u.test(options.sessionSenderId)) {
+        throw new Error("Invalid X-Pi-Web-Session-Id header value");
+      }
+      headers.set("x-pi-web-session-id", options.sessionSenderId);
     }
     if (body !== undefined) headers.set("content-type", options.contentType ?? defaultContentTypeForBody(body));
     return headers;
