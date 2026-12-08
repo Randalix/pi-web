@@ -9,7 +9,7 @@ import { guard } from "lit/directives/guard.js";
 import { keyed } from "lit/directives/keyed.js";
 import { markdownWorkspaceContext, type MarkdownWorkspaceContext, type WorkspaceFileOpenRequest } from "../formatting/workspaceLinks";
 import { DEFAULT_CHAT_BEHAVIORS, type ChatBehaviors } from "../chatBehaviors";
-import { configApi, piWebApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigResponse, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionBackend, type SessionInfo, type SessionLocation, type SessionModel, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
+import { configApi, piWebApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigResponse, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionBackend, type SessionInfo, type SessionLocation, type SessionModel, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionSearchItem, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
 import type { AppAction } from "../actions";
 import { initialAppState, type AppState, type ModelDialogOrigin } from "../appState";
 import { browserErrorContext, browserErrorScopeKey, BrowserErrorReporter, clearBrowserError, machineBrowserErrorScope, visibleBrowserErrors, workspaceBrowserErrorScope, type BrowserError, type BrowserErrorScope } from "../browserErrors";
@@ -112,6 +112,7 @@ import "./appShell/ShortcutsBarReserve";
 import "./CommandPicker";
 import "./ModelPicker";
 import "./ActionPalette";
+import "./QuickSwitcher";
 import "./AuthDialog";
 import "./ProjectDialog";
 import "./ProjectSettingsDialog";
@@ -2444,6 +2445,7 @@ export class PiWebApp extends LitElement {
     selectMachine: (machine: Machine) => this.selectNavigationItem("machines", "projects", () => this.selectMachineWithMemory(machine)),
     removeMachine: (machine: Machine) => { void this.removeMachine(machine); },
     showActions: () => { this.setState({ actionPaletteOpen: true }); },
+    openQuickSwitch: () => { this.setState({ quickSwitcherOpen: true }); },
     toggleProjects: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("projects"); },
     toggleWorkspaces: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("workspaces"); },
     toggleSessions: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("sessions"); },
@@ -2587,6 +2589,7 @@ export class PiWebApp extends LitElement {
         .sessionLabelItems=${guard(this.workspaceSurfaceInputs(), () => (session: SessionInfo) => this.sessionLabelItems(session))}
         .refreshControl=${this.appShell.shouldShowAppRefreshInHeader() ? this.renderAppRefresh() : undefined}
         .onShowActions=${this.navigationActions.showActions}
+        .onOpenQuickSwitch=${this.navigationActions.openQuickSwitch}
         .onTogglePanel=${this.appShell.isMobileNavigationLayout ? undefined : this.navigationPanelActions.toggle}
         .onToggleProjects=${this.navigationActions.toggleProjects}
         .onToggleWorkspaces=${this.navigationActions.toggleWorkspaces}
@@ -2662,6 +2665,32 @@ export class PiWebApp extends LitElement {
     } finally {
       if (this.pendingProjectNavigation === pending) this.pendingProjectNavigation = undefined;
     }
+  }
+
+  private async quickSwitchSelectProject(project: Project): Promise<void> {
+    this.setState({ quickSwitcherOpen: false });
+    await this.selectNavigationItem("projects", "workspaces", () => this.selectProjectFromNavigation(project));
+  }
+
+  private async quickSwitchStartProjectSession(project: Project, backend: SessionBackend): Promise<void> {
+    this.setState({ quickSwitcherOpen: false });
+    if (this.state.selectedProject?.id !== project.id) {
+      const selected = await this.selectProjectFromNavigation(project);
+      if (!selected) return;
+    }
+    // Project selection resolves the workspaces; a start needs that resolution settled.
+    if (this.state.selectedWorkspace === undefined) return;
+    this.startSessionAndOpenChat(undefined, backend);
+  }
+
+  private async quickSwitchSelectSession(item: SessionSearchItem): Promise<void> {
+    this.setState({ quickSwitcherOpen: false });
+    const project = this.state.projects.find((candidate) => candidate.id === item.projectId)
+      ?? this.state.projects.find((candidate) => item.cwd === candidate.path || item.cwd.startsWith(`${candidate.path}/`));
+    // Route restoration owns project/workspace resolution and session selection.
+    await this.navigate(project === undefined
+      ? { machineId: selectedMachineId(this.state), sessionId: item.id }
+      : { machineId: selectedMachineId(this.state), projectId: project.id, sessionId: item.id });
   }
 
   private startSessionFromNavigation(backend?: SessionBackend): void {
@@ -3595,6 +3624,7 @@ export class PiWebApp extends LitElement {
         openMcpAuth: (mode) => this.auth.openMcpAuth(mode),
       },
       openActionPalette: () => { this.setState({ actionPaletteOpen: true }); },
+      openQuickSwitcher: () => { this.setState({ quickSwitcherOpen: true }); },
       focusPrompt: () => { this.openChatAndFocusComposer(); },
       addProject: () => { this.setState({ projectDialogOpen: true }); },
       addMachine: () => { this.openMachineDialog(); },
@@ -3625,6 +3655,7 @@ export class PiWebApp extends LitElement {
       reloadPage: () => { this.hardReloadApp(); },
       deleteWorkspace: (workspace) => this.deleteWorkspace(workspace),
       startSession: () => this.withChatScrollTransition(() => { this.startSessionAndOpenChat(); }),
+      startAntigravitySession: () => this.withChatScrollTransition(() => { this.startSessionAndOpenChat(undefined, "antigravity"); }),
       archiveSession: () => this.sessions.archiveSession(),
       reloadSession: () => this.sessions.reloadSession(),
       deleteCachedNewSession: () => this.sessions.deleteCachedNewSession(),
@@ -4834,6 +4865,14 @@ export class PiWebApp extends LitElement {
           .onClose=${this.closeNavigation}
         ></navigation-dialog>` : null}
         ${state.actionPaletteOpen ? html`<action-palette .actions=${this.getActions()} .onRun=${(action: AppAction) => { this.setState({ actionPaletteOpen: false }); this.runAction(action); }} .onCancel=${() => { this.setState({ actionPaletteOpen: false }); }}></action-palette>` : null}
+        ${state.quickSwitcherOpen ? html`<quick-switcher
+          .projects=${state.projects}
+          .onSearchSessions=${(query: string, signal?: AbortSignal) => sessionsApi.searchSessions(query, { machineId: selectedMachineId(state), signal })}
+          .onSelectProject=${(project: Project) => { void this.quickSwitchSelectProject(project); }}
+          .onSelectSession=${(item: SessionSearchItem) => { void this.quickSwitchSelectSession(item); }}
+          .onStartProjectSession=${(project: Project, backend: "pi" | "antigravity") => { void this.quickSwitchStartProjectSession(project, backend); }}
+          .onClose=${() => { this.setState({ quickSwitcherOpen: false }); }}
+        ></quick-switcher>` : null}
         ${this.renderSessionTreeNavigator(state)}
         ${state.projectDialogOpen ? html`<project-dialog .machineId=${selectedMachineId(state)} .onSubmit=${(path: string, create: boolean, trust: ProjectTrustChoice | undefined) => this.projects.addProject(path, create, trust)} .onCancel=${() => { this.setState({ projectDialogOpen: false }); }}></project-dialog>` : null}
         ${this.renderProjectSettings()}

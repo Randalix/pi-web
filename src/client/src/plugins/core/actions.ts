@@ -17,6 +17,14 @@ export function createCoreActions(): PluginAction[] {
       run: (context) => { context.openActionPalette(); },
     },
     {
+      id: "quick-switcher.open",
+      get title() { return m.t("quickSwitcher_open_title"); },
+      get description() { return m.t("quickSwitcher_open_description"); },
+      shortcut: "mod+p",
+      get group() { return m.t("groupNavigation"); },
+      run: (context) => { context.openQuickSwitcher?.(); },
+    },
+    {
       id: "prompt.focus",
       get title() { return m.t("prompt_focus_title"); },
       get description() { return m.t("prompt_focus_description"); },
@@ -144,6 +152,15 @@ export function createCoreActions(): PluginAction[] {
       get group() { return m.t("groupSession"); },
       enabled: hasWorkspace,
       run: (context) => context.startSession(),
+    },
+    {
+      id: "session.start-antigravity",
+      get title() { return m.t("session_startAntigravity_title"); },
+      get description() { return m.t("session_startAntigravity_description"); },
+      shortcut: "mod+shift+enter",
+      get group() { return m.t("groupSession"); },
+      enabled: hasWorkspace,
+      run: (context) => context.startAntigravitySession?.(),
     },
     {
       id: "model.select",

@@ -68,6 +68,7 @@ export class AppNavigationPanel extends LitElement {
   @property({ type: Number }) startingSessionCount = 0;
   @property({ type: Boolean }) canStartSession = false;
   @property({ attribute: false }) onShowActions?: () => void;
+  @property({ attribute: false }) onOpenQuickSwitch?: () => void;
   @property({ attribute: false }) onTogglePanel?: () => void;
   @property({ attribute: false }) onToggleMachines?: () => void;
   @property({ attribute: false }) onToggleProjects?: () => void;
@@ -237,6 +238,12 @@ export class AppNavigationPanel extends LitElement {
         ></machine-switcher>
         <div class="header-actions">
           ${this.refreshControl}
+          <button type="button" class="ui-button quick-switch-button" title=${m.t("quickSwitch")} aria-label=${m.t("quickSwitch")} @click=${() => { this.onOpenQuickSwitch?.(); }}>
+            <svg class="quick-switch-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="10.5" cy="10.5" r="6.5"></circle>
+              <path d="m15.5 15.5 5 5"></path>
+            </svg>
+          </button>
           <button type="button" class="ui-button actions-button" title=${m.t("showActions")} aria-label=${m.t("showActions")} @click=${() => { this.onShowActions?.(); }}>
             <svg class="actions-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
               <path d="M13 2 4 14h7l-1 8 10-13h-7V2Z"></path>
@@ -421,7 +428,8 @@ export class AppNavigationPanel extends LitElement {
     .header-actions { flex: 0 0 auto; display: flex; align-items: stretch; gap: 0; border-inline-start: 1px solid var(--pi-border-muted); }
     .header-actions > * + * { border-inline-start: 1px solid var(--pi-border-muted); }
     .panel-toggle { border-inline-end: 1px solid var(--pi-border-muted); }
-    .actions-icon { flex: 0 0 auto; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .actions-icon, .quick-switch-icon { flex: 0 0 auto; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .quick-switch-button { min-width: 44px; padding-inline: 0; }
     @container navigation-panel (max-width: 400px) {
       .actions-label { display: none; }
       .actions-button { min-width: 44px; padding-inline: 0; }

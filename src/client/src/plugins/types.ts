@@ -259,6 +259,8 @@ export interface PluginRuntimeContext {
   prompt: PluginPromptEditor;
   piWebUnstable?: PiWebUnstableRuntimeContext;
   openActionPalette: () => void;
+  /** Opens the `mod+p` quick switcher; older hosts may omit it. */
+  openQuickSwitcher?: () => void;
   focusPrompt: () => void;
   addProject: () => void | Promise<void>;
   addMachine: () => void | Promise<void>;
@@ -283,6 +285,8 @@ export interface PluginRuntimeContext {
   reloadPage: () => void;
   deleteWorkspace: (workspace?: Workspace) => void | Promise<void>;
   startSession: () => void | Promise<void>;
+  /** Starts a new Antigravity session in the selected workspace; older hosts may omit it. */
+  startAntigravitySession?: () => void | Promise<void>;
   archiveSession: () => void | Promise<void>;
   reloadSession: () => void | Promise<void>;
   deleteCachedNewSession: () => void | Promise<void>;

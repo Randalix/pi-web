@@ -72,6 +72,7 @@ export interface AppState {
   thinkingDialog: { title: string; options: CommandOption[]; selectedValue?: string; origin?: ModelDialogOrigin; defaultValue?: string; defaultsLoading?: boolean } | undefined;
   authDialog: AuthDialogState | undefined;
   actionPaletteOpen: boolean;
+  quickSwitcherOpen: boolean;
   projectDialogOpen: boolean;
   machineDialogOpen: boolean;
   workspaceTool: QualifiedContributionId | undefined;
@@ -166,6 +167,7 @@ export function initialAppState(): AppState {
     thinkingDialog: undefined,
     authDialog: undefined,
     actionPaletteOpen: false,
+    quickSwitcherOpen: false,
     projectDialogOpen: false,
     machineDialogOpen: false,
     workspaceTool: undefined,
