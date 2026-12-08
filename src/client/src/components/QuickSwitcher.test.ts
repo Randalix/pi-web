@@ -84,7 +84,7 @@ describe("quick-switcher modal surface", () => {
     vi.useFakeTimers();
     const onSearchSessions = vi.fn((_query: string, signal?: AbortSignal) => new Promise<{ sessions: SessionSearchItem[] }>((resolve) => {
       // A superseded request settles with empty results; the component drops it.
-      signal?.addEventListener("abort", () => { resolve({ query: "", sessions: [] }); }, { once: true });
+      signal?.addEventListener("abort", () => { resolve({ sessions: [] }); }, { once: true });
     }));
     const switcher = await mountSwitcher({ onSearchSessions });
     onSearchSessions.mockClear();
@@ -114,6 +114,24 @@ describe("quick-switcher modal surface", () => {
 
     expect(onSearchSessions).not.toHaveBeenCalled();
     expect(projectButtons(switcher).some((button) => button.textContent.includes("shop"))).toBe(true);
+  });
+
+  it("aborts an in-flight session search immediately when switching to p: scope", async () => {
+    let signalRef: AbortSignal | undefined;
+    const onSearchSessions = vi.fn((_query: string, signal?: AbortSignal) => new Promise<{ sessions: SessionSearchItem[] }>(() => {
+      signalRef = signal;
+    }));
+    const switcher = await mountSwitcher({ onSearchSessions, projects: [project("p1", "shop")] });
+    expect(signalRef?.aborted).toBe(false);
+    expect(hostText(switcher)).toContain("Searching sessions");
+
+    const input = searchInput(switcher);
+    input.value = "p:shop";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await switcher.updateComplete;
+
+    expect(signalRef?.aborted).toBe(true);
+    expect(hostText(switcher)).not.toContain("Searching sessions");
   });
 
   it("groups recent sessions above projects on an empty query", async () => {

@@ -137,6 +137,14 @@ export class QuickSwitcher extends LitElement {
 
   private scheduleSessionSearch(): void {
     if (this.searchTimer !== undefined) clearTimeout(this.searchTimer);
+    this.searchTimer = undefined;
+    if (parseQuickSwitcherQuery(this.queryText).scope === "projects") {
+      this.searchController?.abort();
+      this.searchController = undefined;
+      this.searching = false;
+      this.searchFailed = false;
+      return;
+    }
     this.searchTimer = setTimeout(() => {
       this.searchTimer = undefined;
       void this.runSessionSearch(parseQuickSwitcherQuery(this.queryText).query);
@@ -241,7 +249,7 @@ export class QuickSwitcher extends LitElement {
         @click=${() => { this.onSelectSession?.(row.session); }}
       >
         <span class="row-main">
-          <strong>${row.session.name ?? row.session.firstMessage}</strong>
+          <strong>${sessionDisplayTitle(row.session)}</strong>
           ${row.session.projectName === undefined || row.session.projectName === "" ? nothing : html`<small class="ui-selection-detail session-project">${row.session.projectName}</small>`}
         </span>
         ${backendBadge(row.session) === null ? nothing : html`<kbd class="session-backend">${backendBadge(row.session)}</kbd>`}
@@ -297,4 +305,10 @@ function backendBadge(session: SessionSearchItem): string | null {
   if (session.backend === "antigravity") return "AGY";
   if (session.backend === "claude") return "Claude";
   return null;
+}
+
+function sessionDisplayTitle(session: SessionSearchItem): string {
+  if (session.name !== undefined && session.name !== "") return session.name;
+  if (session.firstMessage !== "") return session.firstMessage;
+  return session.id;
 }

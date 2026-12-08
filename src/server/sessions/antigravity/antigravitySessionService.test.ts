@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GlobalSessionEvent, SessionUiEvent } from "../../../shared/apiTypes.js";
 import { SessionEventHub } from "../../realtime/sessionEventHub.js";
 import { AntigravitySessionService } from "./antigravitySessionService.js";
@@ -350,6 +350,22 @@ describe("AntigravitySessionService discovery", () => {
     registry.update(started.id, { archived: true, archivedAt: "2026-01-03T00:00:00Z" });
     const afterArchive = await service.listAll();
     expect(afterArchive.map((session) => session.id)).toEqual(["ext-1"]);
+  });
+
+  it("listAll discovers sessions across unseen workspaces in a single sessionList call", async () => {
+    const sessionList = vi.fn(() => Promise.resolve([
+      { sessionId: "ext-a", cwd: "/tmp/alpha", title: "Alpha", updatedAt: "2026-01-02T00:00:00Z" },
+      { sessionId: "ext-b", cwd: "/tmp/Coding%20Projects/", title: "Beta", updatedAt: "2026-01-03T00:00:00Z" },
+    ]));
+    const { service } = setup({ sessionList });
+
+    const sessions = await service.listAll();
+
+    expect(sessionList).toHaveBeenCalledTimes(1);
+    expect(sessions.map((session) => [session.id, session.cwd]).sort()).toEqual([
+      ["ext-a", "/tmp/alpha"],
+      ["ext-b", "/tmp/Coding Projects"],
+    ]);
   });
 
   it("listAll falls back to the registry snapshot when discovery fails", async () => {

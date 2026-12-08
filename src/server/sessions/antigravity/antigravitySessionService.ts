@@ -159,19 +159,18 @@ export class AntigravitySessionService implements SessionRouteService {
   }
 
   /**
-   * Every unarchived Antigravity session across all workspaces. Each known
-   * workspace gets one best-effort discovery refresh (5 s client cache);
-   * a discovery failure degrades to the registry snapshot instead of
-   * failing the whole listing.
+   * Every unarchived Antigravity session across all workspaces. Uses a single
+   * best-effort `session/list` discovery refresh (5 s client cache) so even
+   * workspaces never opened in PI WEB yet are surfaced; a discovery failure
+   * degrades to the registry snapshot instead of failing the whole listing.
    */
   async listAll(): Promise<ClientSession[]> {
-    const cwds = [...new Set(this.options.registry.listAll("antigravity").map((record) => record.cwd))];
-    for (const cwd of cwds) {
-      try {
-        await this.discoverIntoRegistry(cwd);
-      } catch {
-        // Discovery never gates the answer; the registry below still serves.
-      }
+    const seedCwd = this.options.registry.listAll("antigravity")[0]?.cwd ?? process.cwd();
+    try {
+      const listed = await this.discoveredSessions(seedCwd);
+      this.upsertDiscoveredSessions(listed);
+    } catch {
+      // Discovery never gates the answer; the registry below still serves.
     }
     return this.options.registry.listAll("antigravity")
       .filter((record) => record.archived !== true)
@@ -559,16 +558,22 @@ export class AntigravitySessionService implements SessionRouteService {
   /** Register sessions the agent reports for this workspace; discovery failures never surface. */
   private async discoverIntoRegistry(cwd: string): Promise<void> {
     const listed = await this.discoveredSessions(cwd);
+    this.upsertDiscoveredSessions(listed, cwd);
+  }
+
+  private upsertDiscoveredSessions(listed: readonly AcpListedSession[], filterCwd?: string): void {
     const nowIso = this.now().toISOString();
     for (const session of listed) {
-      if (!sameWorkspaceCwd(session.cwd, cwd)) continue;
+      if (filterCwd !== undefined && !sameWorkspaceCwd(session.cwd, filterCwd)) continue;
+      const targetCwd = filterCwd ?? stripTrailingSlash(decodeURIComponentSafe(session.cwd));
+      if (targetCwd === "") continue;
       const existing = this.options.registry.listAll("antigravity")
         .find((record) => record.id === session.sessionId || record.externalSessionId === session.sessionId);
       if (existing === undefined) {
         this.options.registry.upsert({
           id: session.sessionId,
           backend: "antigravity",
-          cwd,
+          cwd: targetCwd,
           externalSessionId: session.sessionId,
           ...(session.title === undefined || session.title === "" ? {} : { name: session.title }),
           created: session.updatedAt ?? nowIso,
