@@ -27,8 +27,9 @@ import { isSessionImageMimeType } from "../sessions/sessionMediaIndex.js";
 import { bridgeSockets, markPluginBackendChannelUpgradeRequest } from "../webSocketBridge.js";
 import { applyWorkspaceFilePreviewErrorResponsePolicy, applyWorkspaceFilePreviewResponsePolicy } from "../workspaces/filePreviewResponseHeaders.js";
 import { workspaceFilePreviewErrorResponsePolicy, workspaceFilePreviewResponsePolicy, type WorkspaceFilePreviewResponsePolicy } from "../workspaces/filePreviewResponsePolicy.js";
-import { DEFAULT_REMOTE_HEALTH_TIMEOUT_MS, DEFAULT_REMOTE_REQUEST_TIMEOUT_MS, RemoteMachineRequestError, type MachineClient, type MachineHttpResponse, type MachineJsonResponse, type MachineRequestOptions } from "./machineClient.js";
+import { DEFAULT_REMOTE_HEALTH_TIMEOUT_MS, DEFAULT_REMOTE_REQUEST_TIMEOUT_MS, isRemoteMachineConnectionFailure, RemoteMachineRequestError, type MachineClient, type MachineHttpResponse, type MachineJsonResponse, type MachineRequestOptions } from "./machineClient.js";
 import type { MachineService } from "./machineService.js";
+import { MachineWakeGate, MachineWakeNotConfiguredError } from "./custom/machineWakeGate.js";
 
 export const REMOTE_HTTP_ROUTES = FEDERATED_HTTP_ROUTES;
 export const REMOTE_WEBSOCKET_ROUTES = FEDERATED_WEBSOCKET_ROUTES;
@@ -57,7 +58,21 @@ export function registerMachineProxyRoutes(
   app: FastifyInstance,
   machines: MachineProxyService,
   pluginChannelAdmissions: PluginBackendChannelProxyAdmissionPool = pluginBackendChannelProxyAdmissionPool(app),
+  wakeGate?: MachineWakeGate,
 ): void {
+  if (wakeGate !== undefined) {
+    app.post<{ Params: { machineId: string } }>("/api/machines/:machineId/wake", async (request, reply) => {
+      const client = await machines.remoteClient(request.params.machineId);
+      if (client === undefined) return reply.code(404).send({ error: "Machine not found" });
+      try {
+        return await wakeGate.wake(request.params.machineId);
+      } catch (error) {
+        if (error instanceof MachineWakeNotConfiguredError) return reply.code(400).send({ error: error.message });
+        return reply.code(502).send({ error: "Wake command failed", machineId: request.params.machineId, detail: errorMessage(error) });
+      }
+    });
+  }
+
   for (const spec of REMOTE_HTTP_ROUTES) {
     app.route<{ Params: { machineId: string }; Body: unknown }>({
       method: spec.method,
@@ -98,6 +113,7 @@ export function registerMachineProxyRoutes(
             request.headers["x-pi-web-session-id"],
             reply,
             cancellation?.signal,
+            wakeGate,
           );
         } finally {
           cancellation?.dispose();
@@ -156,6 +172,7 @@ async function proxyHttpRequest(
   sessionSenderId: string | string[] | undefined,
   reply: FastifyReply,
   signal?: AbortSignal,
+  wakeGate?: MachineWakeGate,
 ): Promise<FastifyReply> {
   const sessionMedia = spec.path === "/sessions/:sessionId/media/:mediaId";
   if (sessionMedia) applySessionMediaResponsePolicy(reply);
@@ -204,9 +221,18 @@ async function proxyHttpRequest(
 
     const startedAt = Date.now();
     const requestOptions = proxyRequestOptions(spec, body, contentType, signal, sessionSenderId);
-    const upstream = requestOptions === undefined
-      ? await client.request(method, remotePath, body)
-      : await client.request(method, remotePath, body, requestOptions);
+    const sendUpstream = (): Promise<MachineHttpResponse> => requestOptions === undefined
+      ? client.request(method, remotePath, body)
+      : client.request(method, remotePath, body, requestOptions);
+    const upstream = await sendUpstream().catch(async (error: unknown) => {
+      // Only explicit user actions may wake a sleeping host, and only after an
+      // actual connection failure. Status, health, discovery, and WebSocket
+      // paths never reach this branch (see wiring guard tests).
+      if (wakeGate === undefined || !isUserWakeActionRoute(spec) || !isRemoteMachineConnectionFailure(error)) throw error;
+      if (!(await wakeGate.hasWakeCommand(machineId))) throw error;
+      await wakeGate.wake(machineId);
+      return await sendUpstream();
+    });
     if (sessionMedia) return await proxySessionMediaResponse(reply, upstream);
 
     const responseBody = upstream.body === undefined || responseBodyLimit === undefined
@@ -239,6 +265,17 @@ async function proxyHttpRequest(
     if (isSelectedMachineConfigRequestError(error)) return reply.code(400).send({ error: errorMessage(error) });
     return sendGatewayError(reply, machineId, error);
   }
+}
+
+/** Explicit user actions that count as a wake intent; everything else never wakes. */
+const USER_WAKE_ACTION_ROUTES = new Set([
+  "POST /sessions",
+  "POST /sessions/:sessionId/prompt",
+  "POST /sessions/:sessionId/queue/message",
+]);
+
+function isUserWakeActionRoute(spec: FederatedHttpRouteSpec): boolean {
+  return USER_WAKE_ACTION_ROUTES.has(`${spec.method} ${spec.path}`);
 }
 
 function applySessionMediaResponsePolicy(reply: FastifyReply): void {

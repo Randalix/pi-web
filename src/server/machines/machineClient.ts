@@ -52,10 +52,34 @@ const BLOCKED_CONFIGURED_HEADER_NAMES = new Set([
 ]);
 
 export class RemoteMachineRequestError extends Error {
-  constructor(message: string, readonly statusCode: 502 | 504) {
-    super(message);
+  constructor(message: string, readonly statusCode: 502 | 504, options?: ErrorOptions) {
+    super(message, options);
     this.name = "RemoteMachineRequestError";
   }
+}
+
+/** Underlying failure codes that mean the peer host itself is unreachable, e.g. suspended. */
+const UNREACHABLE_HOST_CAUSE_CODES = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ETIMEDOUT"]);
+
+/**
+ * True when the request failed because the peer host could not be reached at
+ * all (asleep or network down), including the client's own connect timeout.
+ * This is the only failure class a wake gate may react to; ordinary HTTP
+ * errors and response-body problems must never classify as such.
+ */
+export function isRemoteMachineConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof RemoteMachineRequestError)) return false;
+  if (error.statusCode === 504 && error.message === "Remote machine request timed out") return true;
+  return hasUnreachableHostCause(error.cause, 0);
+}
+
+function hasUnreachableHostCause(cause: unknown, depth: number): boolean {
+  if (cause === undefined || depth > 5 || typeof cause !== "object" || cause === null) return false;
+  const code = "code" in cause ? cause["code"] : undefined;
+  if (typeof code === "string" && UNREACHABLE_HOST_CAUSE_CODES.has(code)) return true;
+  const errors = "errors" in cause ? cause["errors"] : undefined;
+  if (Array.isArray(errors) && errors.some((item) => hasUnreachableHostCause(item, depth + 1))) return true;
+  return hasUnreachableHostCause("cause" in cause ? cause["cause"] : undefined, depth + 1);
 }
 
 export class RemoteMachineClient implements MachineClient {
@@ -134,7 +158,9 @@ export class RemoteMachineClient implements MachineClient {
       if (options.signal?.aborted === true || controller.signal.aborted || isAbortError(error)) {
         throw new RemoteMachineRequestError("Remote machine request cancelled", 502);
       }
-      throw new RemoteMachineRequestError(error instanceof Error ? error.message : String(error), 502);
+      // The cause preserves the transport error code (e.g. ECONNREFUSED) so
+      // callers can tell a sleeping host from an ordinary remote failure.
+      throw new RemoteMachineRequestError(error instanceof Error ? error.message : String(error), 502, { cause: error });
     } finally {
       if (!lifetime.retained) cleanup();
     }
