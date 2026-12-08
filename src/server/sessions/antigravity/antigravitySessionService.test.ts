@@ -435,6 +435,54 @@ describe("AntigravitySessionService history replay", () => {
     expect(page.messages.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: "again" }] });
   });
 
+  it("auto-reloads the transcript when an external turn bumps updatedAt", async () => {
+    let updatedAt = "2026-12-07T23:00:00Z";
+    // The meta-update must stay the last element: a replay ends at the first
+    // `session_info_update`, so it may only be appended after the last turn.
+    const replayUpdates: Record<string, unknown>[] = [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "first question" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first answer" } },
+    ];
+    const { service, registry, clients } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-9", cwd: "/tmp/project", updatedAt }]),
+      replayUpdates,
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-9", cwd: "/tmp/project" };
+
+    const first = await service.messages(ref);
+    expect(first.total).toBe(2);
+    const loadClient = clients.at(-1);
+
+    // An external Codeman turn lands while pi-web has the history cached.
+    replayUpdates.push(
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "second question" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second answer" } },
+      { sessionUpdate: "session_info_update", title: "second" },
+    );
+    updatedAt = "2026-12-07T23:05:00Z";
+
+    const second = await service.messages(ref);
+    expect(second.total).toBe(4);
+    // The stale client is replaced by a fresh one that re-ran `session/load`.
+    expect(loadClient?.closed).toBe(true);
+    const freshClient = clients.at(-1);
+    expect(freshClient).not.toBe(loadClient);
+    expect(freshClient?.closed).toBe(false);
+    // No duplicates: the fresh replay replaced the cached transcript.
+    const rendered = second.messages.map((message) => JSON.stringify(message));
+    expect(new Set(rendered).size).toBe(4);
+    expect((await service.status(ref)).messageCount).toBe(4);
+    expect(registry.get("ext-9")?.messageCount).toBe(4);
+
+    // With an unchanged updatedAt no further reload happens.
+    const clientsBefore = clients.length;
+    const third = await service.messages(ref);
+    expect(third.total).toBe(4);
+    expect(clients).toHaveLength(clientsBefore);
+    expect(registry.get("ext-9")?.modified).toBe("2026-12-07T23:05:00Z");
+  });
+
   it("still builds history when the replay ends without a meta-update", async () => {
     const { service } = setup({
       sessionList: () => Promise.resolve([{ sessionId: "ext-2", cwd: "/tmp/project" }]),
@@ -630,6 +678,27 @@ describe("AntigravitySessionService session management", () => {
     expect(status.model?.id).toBe("gemini-high");
 
     await expect(service.setModel(ref, "antigravity", "nope")).rejects.toThrow("Model unavailable: nope");
+  });
+
+  it("maps modelId descriptors to picker ids and keeps name as the display label", async () => {
+    const { service, clients } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-7", cwd: "/tmp/project" }]),
+      loadResult: {
+        models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+      },
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-7", cwd: "/tmp/project" };
+    await service.messages(ref);
+
+    const models = await service.availableModels(ref);
+    expect(models).toEqual([{ id: "gemini-4-neon", name: "Gemini 4 Neon" }]);
+
+    const status = await service.setModel(ref, "antigravity", "gemini-4-neon");
+    expect(clients.at(-1)?.configOptionCalls).toEqual([{ sessionId: "ext-7", configId: "model", value: "gemini-4-neon" }]);
+    expect(status.model).toEqual({ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" });
+
+    await expect(service.setModel(ref, "antigravity", "Gemini 4 Neon")).rejects.toThrow("Model unavailable: Gemini 4 Neon");
   });
 
   it("returns undefined media and consistent empty snapshots", async () => {
