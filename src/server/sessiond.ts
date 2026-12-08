@@ -105,6 +105,7 @@ import { SessionBackendRouter } from "./sessions/custom/sessionBackendRouter.js"
 import { AntigravitySessionService } from "./sessions/antigravity/antigravitySessionService.js";
 import { PersistentMailboxStore } from "./sessions/custom/mailboxStore.js";
 import { registerMailboxRoutes } from "./sessions/custom/mailboxRoutes.js";
+import { registerSessionSearchRoutes } from "./sessions/custom/sessionSearchRoutes.js";
 import { MailboxNudger } from "./sessions/custom/mailboxNudger.js";
 
 const daemonEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...process.env });
@@ -536,7 +537,7 @@ async function createSessionDaemonRuntime() {
       await stateOwnership.release();
     };
     projectLifecycle.scheduleCleanup(); // One delayed pass for existing persisted unread, if any.
-    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, routedSessions, mailbox, pins, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
+    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, antigravitySessions, routedSessions, mailbox, pins, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
   } catch (error) {
     await projectLifecycleForFailedConstruction?.closeAll();
     try {
@@ -558,7 +559,7 @@ async function createSessionDaemonRuntime() {
   }
 }
 
-function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, routedSessions, mailbox, pins, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
+function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, antigravitySessions, routedSessions, mailbox, pins, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
   registerProjectMutationRoutes(app, projectLifecycle, piWebConfigEnforcedSettings(daemonEnvironment)[DEFAULT_WORKTREE_FOLDER_SETTING]);
   registerPluginCatalogRoutes(app, { projects, workspaces: workspaceProviders, sessions, pins });
   registerPluginSessionLifecycleRoutes(app, {
@@ -570,6 +571,15 @@ function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttributio
   registerServerNoticeRoutes(app, serverNotices);
   registerAuthRoutes(app, auth);
   registerMcpAuthRoutes(app, routedSessions);
+  // The quick-switcher search merges both backends directly; register it
+  // before the parameterized session routes so GET /sessions/search matches
+  // the static route instead of a :sessionId.
+  registerSessionSearchRoutes(app, {
+    pi: sessions,
+    antigravity: antigravitySessions,
+    projects,
+    onDelegateError: (backend, error) => { app.log.error({ err: error, backend }, "session search backend delegate failed"); },
+  });
   registerSessionRoutes(app, routedSessions, eventHub);
   // The location lookup needs Pi-internal findSession, which the router does
   // not implement; foreign sessions are found through the workspace search

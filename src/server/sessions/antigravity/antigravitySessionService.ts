@@ -158,6 +158,26 @@ export class AntigravitySessionService implements SessionRouteService {
     return this.options.registry.listByCwd(cwd, "antigravity").map((record) => toClientSession(record));
   }
 
+  /**
+   * Every unarchived Antigravity session across all workspaces. Each known
+   * workspace gets one best-effort discovery refresh (5 s client cache);
+   * a discovery failure degrades to the registry snapshot instead of
+   * failing the whole listing.
+   */
+  async listAll(): Promise<ClientSession[]> {
+    const cwds = [...new Set(this.options.registry.listAll("antigravity").map((record) => record.cwd))];
+    for (const cwd of cwds) {
+      try {
+        await this.discoverIntoRegistry(cwd);
+      } catch {
+        // Discovery never gates the answer; the registry below still serves.
+      }
+    }
+    return this.options.registry.listAll("antigravity")
+      .filter((record) => record.archived !== true)
+      .map((record) => toClientSession(record));
+  }
+
   async start(cwd: string): Promise<ClientSession> {
     const id = randomUUID();
     const client = this.createClient(cwd, id);
