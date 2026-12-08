@@ -168,6 +168,8 @@ export const FEDERATED_HTTP_ROUTES = [
   { method: "POST", path: "/sessions/cleanup" },
   { method: "POST", path: "/sessions/bulk/archive" },
   { method: "POST", path: "/sessions/bulk/delete-archived" },
+  // Static before the parameterized /sessions/:sessionId/... entries.
+  { method: "GET", path: "/sessions/search" },
   { method: "GET", path: "/sessions/:sessionId/location" },
   { method: "GET", path: "/sessions/:sessionId/messages" },
   { method: "GET", path: "/sessions/:sessionId/media/:mediaId", propagateCancellation: true },

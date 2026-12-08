@@ -333,6 +333,34 @@ describe("AntigravitySessionService discovery", () => {
     // The failed discovery client is closed instead of leaked.
     expect(clients.at(-1)?.closed).toBe(true);
   });
+
+  it("listAll merges discovery refreshes across known workspaces and omits archived records", async () => {
+    const { service, registry } = setup({
+      sessionList: () => Promise.resolve([
+        { sessionId: "ext-1", cwd: "/tmp/project", title: "Discovered", updatedAt: "2026-01-02T00:00:00Z" },
+      ]),
+    });
+    const started = await service.start("/tmp/project");
+
+    const sessions = await service.listAll();
+
+    expect(sessions.map((session) => session.id).sort()).toEqual(["ext-1", started.id].sort());
+    expect(sessions.every((session) => session.backend === "antigravity" && session.cwd === "/tmp/project")).toBe(true);
+
+    registry.update(started.id, { archived: true, archivedAt: "2026-01-03T00:00:00Z" });
+    const afterArchive = await service.listAll();
+    expect(afterArchive.map((session) => session.id)).toEqual(["ext-1"]);
+  });
+
+  it("listAll falls back to the registry snapshot when discovery fails", async () => {
+    const { service } = setup({ sessionList: () => Promise.reject(new Error("agy unreachable")) });
+    await service.start("/tmp/project");
+
+    const sessions = await service.listAll();
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.externalSessionId).toBe("acp-session-1");
+  });
 });
 
 describe("AntigravitySessionService history replay", () => {

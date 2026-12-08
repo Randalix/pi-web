@@ -1663,6 +1663,19 @@ export class PiSessionService implements SessionRouteService {
     }
   }
 
+  /**
+   * Every unarchived session across all workspaces, newest first. Pure file
+   * listing: no cold session runtime is opened.
+   */
+  async listAllUnarchived(): Promise<ClientSession[]> {
+    const [sessions, archivedRecords] = await Promise.all([this.sessionManager.listAll(), this.archiveStore.list()]);
+    const archivedIds = new Set(archivedRecords.map((record) => record.sessionId));
+    return sessions
+      .filter((session) => !archivedIds.has(session.id))
+      .map((session) => clientSessionFromListEntry(session))
+      .sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified));
+  }
+
   async list(cwd: string): Promise<ClientSession[]> {
     const [sessions, archivedRecords] = await Promise.all([this.sessionManager.list(cwd), this.archiveStore.list()]);
     const sessionsById = new Map(sessions.map((session) => [session.id, session]));

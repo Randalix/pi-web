@@ -728,6 +728,24 @@ export interface SessionInfo extends SessionRef {
   archivedAt?: string;
 }
 
+export interface SessionSearchItem {
+  id: string;
+  cwd: string;
+  backend?: SessionBackend;
+  externalSessionId?: string;
+  name?: string;
+  firstMessage: string;
+  modified: string;
+  messageCount: number;
+  projectId?: string;
+  projectName?: string;
+}
+
+export interface SessionSearchResponse {
+  query: string;
+  sessions: SessionSearchItem[];
+}
+
 export interface ArchiveSessionsResponse {
   archived: true;
   sessionIds?: string[];
