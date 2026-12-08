@@ -284,6 +284,17 @@ describe("session API compatibility", () => {
     expect(JSON.parse(requestBody(fetchCall(fetchMock, 0)[1]))).toEqual({ cwd: "/repo" });
   });
 
+  it("searches sessions through encoded machine routes with query and limit", async () => {
+    const response = { query: "wake", sessions: [{ id: "s 1", cwd: "/repo", firstMessage: "hi", modified: "now", messageCount: 0 }] };
+    const fetchMock = stubSequenceFetch([jsonResponse(response), jsonResponse({ query: "", sessions: [] })]);
+
+    await expect(sessionsApi.searchSessions("wake & go", { limit: 10, machineId: "remote a" })).resolves.toEqual(response);
+    expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/machines/remote%20a/sessions/search?q=wake+%26+go&limit=10");
+
+    await expect(sessionsApi.searchSessions("")).resolves.toEqual({ query: "", sessions: [] });
+    expect(fetchCall(fetchMock, 1)[0]).toBe("https://pi.example.test/api/machines/local/sessions/search?q=");
+  });
+
   it("reads and acknowledges daemon-owned unread state through encoded machine routes", async () => {
     const unread = {
       catalogId: "catalog-a",

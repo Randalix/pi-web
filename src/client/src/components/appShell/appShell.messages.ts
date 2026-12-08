@@ -4,6 +4,7 @@ export default {
   navigation: message("Navigation", "Title and accessible name of the destination chooser"),
   actions: message("Actions", "Navigation header action palette button"),
   showActions: message("Show Actions", "Open the action palette"),
+  quickSwitch: message("Quick switch (Ctrl+P)", "Navigation header quick switcher button"),
   reload: message("Full page reload", "Reload the whole browser application"),
   sessions: message("Sessions", "Main navigation destination"),
   chat: message("Chat", "Main conversation destination"),

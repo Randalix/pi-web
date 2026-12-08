@@ -1,6 +1,6 @@
 import { parseSessionDefaults } from "../../../shared/sessionDefaults";
 import type { WorkspaceTreeMetadataMode } from "../../../shared/pluginApiTypes";
-import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
+import type { SessionDefaultsUpdate, SessionSearchResponse } from "../../../shared/apiTypes";
 import type { ProjectSettingsUpdate } from "../../../shared/apiTypes";
 import type { AskUserSubmission, DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBackend, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
@@ -48,6 +48,7 @@ import {
   parseSessionInfo,
   parseSessionLocation,
   parseSessionNotificationInboxSnapshot,
+  parseSessionSearchResponse,
   parseServerNoticeSnapshot,
   parseSessionStatus,
   parseSessionUnreadCatalogSnapshot,
@@ -265,6 +266,15 @@ export const sessionsApi = {
     arrayOf(parseSessionInfo),
     options?.signal === undefined ? undefined : { signal: options.signal },
   ),
+  searchSessions: (query: string, options?: { limit?: number | undefined; machineId?: string | undefined; signal?: AbortSignal | undefined }): Promise<SessionSearchResponse> => {
+    const params = new URLSearchParams({ q: query });
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+    return request(
+      `${machinePrefix(options?.machineId)}/sessions/search?${params.toString()}`,
+      parseSessionSearchResponse,
+      options?.signal === undefined ? undefined : { signal: options.signal },
+    );
+  },
   sessionLocation: (sessionId: string, machineId = "local", options?: { signal?: AbortSignal; timeoutMs?: number }) => request(
     `${machinePrefix(machineId)}/sessions/${encodeURIComponent(sessionId)}/location`,
     parseSessionLocation,
