@@ -19,6 +19,7 @@ export const {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  createBashToolDefinition,
   createCodemodeExtension,
   createEditToolDefinition,
   createEventBus,

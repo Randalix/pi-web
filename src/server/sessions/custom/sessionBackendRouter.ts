@@ -65,6 +65,14 @@ export type ForeignSessionBackend = Exclude<SessionBackend, "pi">;
 /** Fixed iteration order for delegate fan-out (delegates is a Partial record). */
 const FOREIGN_SESSION_BACKENDS: readonly ForeignSessionBackend[] = ["antigravity", "claude"];
 
+/**
+ * Stable daemon identity marker for foreign sessions' empty notification
+ * inboxes. Foreign sessions never live in the Pi notification store, so their
+ * inbox is always empty; the marker keeps dismiss echoes and client-side
+ * staleness guards consistent without inventing a Pi store identity.
+ */
+const FOREIGN_NOTIFICATIONS_DAEMON_INSTANCE_ID = "foreign-session-backend";
+
 /** A foreign backend's route surface; shutdown is optional (only daemons have one). */
 export type SessionBackendDelegate = SessionRouteService & { shutdown?: () => Promise<void> | void };
 
@@ -346,14 +354,19 @@ export class SessionBackendRouter implements SessionRouteService, McpAuthRouteSe
   }
 
   notificationInbox(ref: SessionRouteRef): SessionNotificationInboxSnapshot | Promise<SessionNotificationInboxSnapshot> {
+    if (this.foreignBackend(ref) !== undefined) return emptyForeignNotificationInbox(ref);
     return this.pi.notificationInbox(ref);
   }
 
   dismissNotification(ref: SessionRouteRef, request: Omit<SessionNotificationDismissRequest, "cwd">): SessionNotificationInboxSnapshot | Promise<SessionNotificationInboxSnapshot> {
+    // A foreign session has no notifications to dismiss; the empty snapshot
+    // keeps the client's inbox view consistent instead of surfacing a 404.
+    if (this.foreignBackend(ref) !== undefined) return emptyForeignNotificationInbox(ref);
     return this.pi.dismissNotification(ref, request);
   }
 
   dismissAllNotifications(ref: SessionRouteRef, request: Omit<SessionNotificationDismissAllRequest, "cwd">): SessionNotificationInboxSnapshot | Promise<SessionNotificationInboxSnapshot> {
+    if (this.foreignBackend(ref) !== undefined) return emptyForeignNotificationInbox(ref);
     return this.pi.dismissAllNotifications(ref, request);
   }
 
@@ -432,6 +445,17 @@ export class SessionBackendRouter implements SessionRouteService, McpAuthRouteSe
     }
     return [...groups.entries()];
   }
+}
+
+/** Clean, empty inbox for a foreign session; it is never in the Pi notification store. */
+function emptyForeignNotificationInbox(ref: SessionRouteRef): SessionNotificationInboxSnapshot {
+  return {
+    daemonInstanceId: FOREIGN_NOTIFICATIONS_DAEMON_INSTANCE_ID,
+    catalogRevision: 0,
+    summary: { sessionId: ref.id, cwd: ref.cwd, inboxRevision: 0, retainedCount: 0, discardedCount: 0 },
+    notifications: [],
+    dismissThrough: { order: 0, overflowWatermark: 0 },
+  };
 }
 
 function errorMessage(error: unknown): string {

@@ -28,6 +28,8 @@ class FakeAcpClient implements AcpClientLike {
   sessionListImpl: (() => Promise<AcpListedSession[]>) | undefined;
   /** Emitted as `session/update` notifications during `sessionLoad`, like a real replay. */
   replayUpdates: Record<string, unknown>[] = [];
+  /** Returned by `sessionLoad`; real agents report models and config options here. */
+  loadResult: Record<string, unknown> = {};
 
   private readonly updateHandlers: AcpSessionUpdateHandler[] = [];
   private readonly permissionHandlers: AcpPermissionRequestHandler[] = [];
@@ -48,7 +50,7 @@ class FakeAcpClient implements AcpClientLike {
   sessionLoad(cwd: string, sessionId: string): Promise<AcpSessionLoadResult> {
     this.loadCalls.push({ cwd, sessionId });
     for (const update of this.replayUpdates) this.emitUpdate(update);
-    return Promise.resolve({});
+    return Promise.resolve(this.loadResult);
   }
 
   sessionList(): Promise<AcpListedSession[]> {
@@ -109,7 +111,7 @@ interface CapturedEvent {
   event: SessionUiEvent;
 }
 
-function setup(options?: { sessionList?: () => Promise<AcpListedSession[]>; replayUpdates?: Record<string, unknown>[] }) {
+function setup(options?: { sessionList?: () => Promise<AcpListedSession[]>; replayUpdates?: Record<string, unknown>[]; loadResult?: Record<string, unknown> }) {
   const registry = new InMemorySessionBackendRegistry();
   const events: CapturedEvent[] = [];
   const globalEvents: GlobalSessionEvent[] = [];
@@ -132,6 +134,7 @@ function setup(options?: { sessionList?: () => Promise<AcpListedSession[]>; repl
       const client = new FakeAcpClient();
       if (options?.sessionList !== undefined) client.sessionListImpl = options.sessionList;
       if (options?.replayUpdates !== undefined) client.replayUpdates = options.replayUpdates;
+      if (options?.loadResult !== undefined) client.loadResult = options.loadResult;
       clients.push(client);
       return client;
     },
@@ -362,6 +365,124 @@ describe("AntigravitySessionService history replay", () => {
     expect(clients.at(-1)?.loadCalls).toEqual([{ cwd: "/home/joe/wiki/Coding Projects", sessionId: "ext-1" }]);
   });
 
+  it("captures the loaded session's model from the session/load result for status", async () => {
+    const { service } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-3", cwd: "/tmp/project" }]),
+      loadResult: {
+        models: {
+          availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+          currentModelId: "gemini-4-neon-high",
+        },
+        configOptions: [{ id: "model", currentValue: "gemini-4-neon" }],
+      },
+      replayUpdates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } },
+      ],
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-3", cwd: "/tmp/project" };
+    await service.messages(ref);
+
+    const status = await service.status(ref);
+    expect(status.model).toEqual({ provider: "antigravity", id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" });
+  });
+
+  it("falls back to the model config option when no current model id is reported", async () => {
+    const { service } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-4", cwd: "/tmp/project" }]),
+      loadResult: {
+        configOptions: [{ id: "model", currentValue: "gemini-4-carbon" }],
+      },
+      replayUpdates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } },
+      ],
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-4", cwd: "/tmp/project" };
+    await service.messages(ref);
+
+    const status = await service.status(ref);
+    expect(status.model).toEqual({ provider: "antigravity", id: "gemini-4-carbon" });
+  });
+
+  it("does not leak a re-established load replay into the live stream", async () => {
+    const { service, events } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-5", cwd: "/tmp/project" }]),
+      replayUpdates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "old user" } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "old assistant" } },
+      ],
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-5", cwd: "/tmp/project" };
+    // First load puts the history into the transcript.
+    const firstPage = await service.messages(ref);
+    expect(firstPage.total).toBe(2);
+    // The agent process goes away; the next prompt re-establishes it, and
+    // `session/load` replays the history again. That replay must not leak
+    // into the live translator as assistant deltas glued onto the transcript.
+    await service.stop(ref);
+    events.length = 0;
+
+    await service.prompt(ref, "again");
+    await waitForIdle(service, ref.id);
+
+    const deltaTexts = events.flatMap((captured) => captured.event.type === "assistant.delta" ? [captured.event.text] : []);
+    expect(deltaTexts).toEqual([]);
+    const page = await service.messages(ref);
+    expect(page.total).toBe(3);
+    expect(page.messages.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: "again" }] });
+  });
+
+  it("auto-reloads the transcript when an external turn bumps updatedAt", async () => {
+    let updatedAt = "2026-12-07T23:00:00Z";
+    // The meta-update must stay the last element: a replay ends at the first
+    // `session_info_update`, so it may only be appended after the last turn.
+    const replayUpdates: Record<string, unknown>[] = [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "first question" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first answer" } },
+    ];
+    const { service, registry, clients } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-9", cwd: "/tmp/project", updatedAt }]),
+      replayUpdates,
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-9", cwd: "/tmp/project" };
+
+    const first = await service.messages(ref);
+    expect(first.total).toBe(2);
+    const loadClient = clients.at(-1);
+
+    // An external Codeman turn lands while pi-web has the history cached.
+    replayUpdates.push(
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "second question" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second answer" } },
+      { sessionUpdate: "session_info_update", title: "second" },
+    );
+    updatedAt = "2026-12-07T23:05:00Z";
+
+    const second = await service.messages(ref);
+    expect(second.total).toBe(4);
+    // The stale client is replaced by a fresh one that re-ran `session/load`.
+    expect(loadClient?.closed).toBe(true);
+    const freshClient = clients.at(-1);
+    expect(freshClient).not.toBe(loadClient);
+    expect(freshClient?.closed).toBe(false);
+    // No duplicates: the fresh replay replaced the cached transcript.
+    const rendered = second.messages.map((message) => JSON.stringify(message));
+    expect(new Set(rendered).size).toBe(4);
+    expect((await service.status(ref)).messageCount).toBe(4);
+    expect(registry.get("ext-9")?.messageCount).toBe(4);
+
+    // With an unchanged updatedAt no further reload happens.
+    const clientsBefore = clients.length;
+    const third = await service.messages(ref);
+    expect(third.total).toBe(4);
+    expect(clients).toHaveLength(clientsBefore);
+    expect(registry.get("ext-9")?.modified).toBe("2026-12-07T23:05:00Z");
+  });
+
   it("still builds history when the replay ends without a meta-update", async () => {
     const { service } = setup({
       sessionList: () => Promise.resolve([{ sessionId: "ext-2", cwd: "/tmp/project" }]),
@@ -557,6 +678,27 @@ describe("AntigravitySessionService session management", () => {
     expect(status.model?.id).toBe("gemini-high");
 
     await expect(service.setModel(ref, "antigravity", "nope")).rejects.toThrow("Model unavailable: nope");
+  });
+
+  it("maps modelId descriptors to picker ids and keeps name as the display label", async () => {
+    const { service, clients } = setup({
+      sessionList: () => Promise.resolve([{ sessionId: "ext-7", cwd: "/tmp/project" }]),
+      loadResult: {
+        models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+      },
+    });
+    await service.list("/tmp/project");
+    const ref = { id: "ext-7", cwd: "/tmp/project" };
+    await service.messages(ref);
+
+    const models = await service.availableModels(ref);
+    expect(models).toEqual([{ id: "gemini-4-neon", name: "Gemini 4 Neon" }]);
+
+    const status = await service.setModel(ref, "antigravity", "gemini-4-neon");
+    expect(clients.at(-1)?.configOptionCalls).toEqual([{ sessionId: "ext-7", configId: "model", value: "gemini-4-neon" }]);
+    expect(status.model).toEqual({ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" });
+
+    await expect(service.setModel(ref, "antigravity", "Gemini 4 Neon")).rejects.toThrow("Model unavailable: Gemini 4 Neon");
   });
 
   it("returns undefined media and consistent empty snapshots", async () => {

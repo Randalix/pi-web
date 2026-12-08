@@ -14,6 +14,7 @@ import {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  createBashToolDefinition,
   createEventBus,
   createEditToolDefinition,
   defineTool,
@@ -1113,7 +1114,12 @@ function createDefaultRuntimeFactory(
     const resolvedDelegationToolsEnabled = delegationToolsEnabled
       ?? await sessionAllowsDelegationTools(sessionManager, sessionManagers);
     dispatchEnabled = resolvedDelegationToolsEnabled;
-    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging, checkSelfArchive);
+    const customTools = [
+      // Override the SDK bash tool so every agent-run command sees the PI WEB
+      // session facts (see `createPiWebBashToolDefinition`).
+      createPiWebBashToolDefinition(cwd, () => sessionManager.getSessionId()),
+      ...createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging, checkSelfArchive),
+    ];
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -1126,6 +1132,33 @@ function createDefaultRuntimeFactory(
     sessionEvents.register(result.session, eventBus);
     return { ...result, services, diagnostics: [...projectTrustDiagnostics, ...services.diagnostics] };
   };
+}
+
+/**
+ * The SDK bash tool with PI WEB's session environment injected: every command
+ * the agent runs sees `PI_WEB_SESSION_ID` and `PI_WEB_SESSION_CWD`, matching
+ * what foreign backends receive in their child-process env. The SDK's own
+ * `PI_*` session facts stay exposed; the hook only adds the PI WEB pair. A
+ * custom tool with the same name replaces the builtin definition, the same
+ * override pattern the PI WEB edit tool uses.
+ */
+export function createPiWebBashToolDefinition(cwd: string, resolveSessionId: () => string | undefined) {
+  const bashTool = createBashToolDefinition(cwd, {
+    spawnHook: (context) => {
+      const sessionId = resolveSessionId();
+      return {
+        ...context,
+        env: {
+          ...context.env,
+          ...(sessionId === undefined || sessionId === "" ? {} : { PI_WEB_SESSION_ID: sessionId }),
+          PI_WEB_SESSION_CWD: context.cwd,
+        },
+      };
+    },
+  });
+  // defineTool re-types the SDK definition for the loose customTools slot,
+  // the same way the PI WEB edit override does.
+  return defineTool({ ...bashTool });
 }
 
 type PiWebEditToolDetails = EditToolDetails | { preview: EditPreviewResult; presentation: { kind: "editPreviewComputed" } } | undefined;

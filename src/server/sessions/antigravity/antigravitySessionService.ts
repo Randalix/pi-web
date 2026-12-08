@@ -103,6 +103,8 @@ interface AntigravitySessionState {
   stopping: boolean;
   /** Sessions started in this process have nothing to replay; discovered sessions load history lazily. */
   historyLoaded: boolean;
+  /** Registry `modified` at the last `session/load` replay; a newer value means an external turn landed. */
+  historyLoadedModified: string | undefined;
   replay: AcpHistoryReplay | undefined;
   replaySettle: (() => void) | undefined;
 }
@@ -177,7 +179,7 @@ export class AntigravitySessionService implements SessionRouteService {
     if (this.options.defaultModel !== undefined) {
       try {
         await client.setConfigOption(created.sessionId, "model", this.options.defaultModel);
-        state.model = { id: this.options.defaultModel, name: this.options.defaultModel };
+        state.model = { provider: "antigravity", id: this.options.defaultModel, name: this.options.defaultModel };
       } catch {
         // A rejected default model must not block session creation; the picker still shows the agent's models.
       }
@@ -189,7 +191,11 @@ export class AntigravitySessionService implements SessionRouteService {
 
   async messages(ref: SessionRouteRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
     const state = this.stateFor(ref);
-    if (!state.historyLoaded && state.transcript.length === 0) await this.loadHistory(state);
+    if (!state.historyLoaded && state.transcript.length === 0) {
+      await this.loadHistory(state);
+    } else if (state.historyLoadedModified !== undefined && !state.isStreaming) {
+      await this.refreshStaleHistory(state);
+    }
     const total = state.transcript.length;
     const limit = clampPageLimit(page?.limit);
     const end = page?.before === undefined ? total : Math.min(Math.max(page.before, 0), total);
@@ -227,8 +233,11 @@ export class AntigravitySessionService implements SessionRouteService {
   async availableModels(ref: SessionRouteRef): Promise<ClientSessionModel[]> {
     const state = this.stateFor(ref);
     return state.models.flatMap((model): ClientSessionModel[] => {
-      const id = typeof model.name === "string" ? model.name : undefined;
-      return id === undefined ? [] : [{ id, name: typeof model.description === "string" ? model.description : id }];
+      const id = modelPickerId(model);
+      if (id === undefined) return [];
+      const name = nonEmptyString(model.name)
+        ?? (typeof model.description === "string" && model.description !== "" ? model.description : id);
+      return [{ id, name }];
     });
   }
 
@@ -245,12 +254,14 @@ export class AntigravitySessionService implements SessionRouteService {
 
   async setModel(ref: SessionRouteRef, _provider: string, modelId: string): Promise<ClientSessionStatus> {
     const state = this.stateFor(ref);
-    if (state.models.length > 0 && !state.models.some((model) => model.name === modelId)) {
+    if (state.models.length > 0 && !state.models.some((model) => modelPickerId(model) === modelId)) {
       throw new Error(`Model unavailable: ${modelId}`);
     }
     const client = await this.ensureClient(state, state.client === undefined);
     await client.setConfigOption(state.externalSessionId, "model", modelId);
-    state.model = { id: modelId, name: modelId };
+    const match = state.models.find((model) => modelPickerId(model) === modelId);
+    const displayName = nonEmptyString(match?.name);
+    state.model = { provider: "antigravity", id: modelId, ...(displayName === undefined ? { name: modelId } : { name: displayName }) };
     this.emitStatus(state);
     return this.buildStatus(state);
   }
@@ -323,11 +334,15 @@ export class AntigravitySessionService implements SessionRouteService {
 
   async reload(ref: SessionRouteRef): Promise<void> {
     const state = this.stateFor(ref);
+    state.historyLoaded = false;
+    state.historyLoadedModified = undefined;
     const client = state.client;
     state.client = undefined;
     state.stopping = false;
     if (client !== undefined) await client.close().catch(() => undefined);
-    await this.ensureClient(state, true);
+    state.transcript = [];
+    state.translator.reset();
+    await this.loadHistory(state);
     this.emitStatus(state);
   }
 
@@ -599,8 +614,7 @@ export class AntigravitySessionService implements SessionRouteService {
   private createState(record: SessionBackendRecord, created?: AcpSessionNewResult): AntigravitySessionState {
     const existing = this.states.get(record.id);
     if (existing !== undefined) return existing;
-    const configModel = created?.configOptions
-      ?.find((option) => option.configId === "model")?.currentValue;
+    const info = sessionModelInfo(created);
     const state: AntigravitySessionState = {
       id: record.id,
       cwd: record.cwd,
@@ -609,17 +623,17 @@ export class AntigravitySessionService implements SessionRouteService {
       transcript: [],
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       isStreaming: false,
-      model: typeof configModel === "string" && configModel !== ""
-        ? { id: configModel, name: configModel }
-        : this.options.defaultModel === undefined
+      model: info.model
+        ?? (this.options.defaultModel === undefined
           ? undefined
-          : { id: this.options.defaultModel, name: this.options.defaultModel },
-      models: created?.models?.availableModels ?? [],
+          : { provider: "antigravity", id: this.options.defaultModel, name: this.options.defaultModel }),
+      models: info.models,
       pendingDialogs: [],
       pendingAsks: new Map(),
       client: undefined,
       stopping: false,
       historyLoaded: created !== undefined,
+      historyLoadedModified: undefined,
       replay: undefined,
       replaySettle: undefined,
     };
@@ -672,12 +686,81 @@ export class AntigravitySessionService implements SessionRouteService {
     state.replay = undefined;
     state.replaySettle = undefined;
     const messages = replay.finish();
+    state.historyLoadedModified = this.options.registry.get(state.id)?.modified;
     if (messages.length === 0) return;
     state.transcript.push(...messages);
     const record = this.options.registry.get(state.id);
     if (record !== undefined) {
-      this.options.registry.update(state.id, { messageCount: (record.messageCount ?? 0) + messages.length });
+      this.options.registry.update(state.id, { messageCount: state.transcript.length });
     }
+  }
+
+  /**
+   * Auto-refresh the cached transcript when an external writer (Codeman, a
+   * terminal resume) changed the session: pull a newer `modified` from the
+   * cached `session/list` and re-run `session/load` when it advanced.
+   */
+  private async refreshStaleHistory(state: AntigravitySessionState): Promise<void> {
+    const loaded = state.historyLoadedModified;
+    if (loaded === undefined) return;
+    const external = await this.refreshExternalModified({ id: state.id, cwd: state.cwd });
+    if (external === undefined || external <= loaded) return;
+    await this.reloadTranscript(state, external);
+  }
+
+  /**
+   * Pull a newer `modified` for one session from the cached `session/list`.
+   * Returns the agent's `updatedAt` when it advanced past the registry; local
+   * prompt turns never count, only what the agent reports externally.
+   */
+  private async refreshExternalModified(ref: SessionRouteRef): Promise<string | undefined> {
+    if (this.options.discoverExternalSessions === false) return undefined;
+    const record = this.options.registry.get(ref.id);
+    if (record === undefined) return undefined;
+    let listed: AcpListedSession[];
+    try {
+      listed = await this.discoveredSessions(ref.cwd);
+    } catch {
+      return undefined;
+    }
+    const match = listed.find((session) => session.sessionId === ref.id || session.sessionId === record.externalSessionId);
+    if (match?.updatedAt === undefined || match.updatedAt <= record.modified) return undefined;
+    this.options.registry.update(ref.id, { modified: match.updatedAt });
+    return match.updatedAt;
+  }
+
+  /**
+   * Re-fetch the transcript via `session/load` after an external turn: the
+   * fresh replay replaces the cached transcript without duplicates. When the
+   * agent cannot be reached the cache stays and the next call retries.
+   */
+  private async reloadTranscript(state: AntigravitySessionState, externalModified: string): Promise<void> {
+    const client = state.client;
+    state.client = undefined;
+    state.stopping = false;
+    if (client !== undefined) await client.close().catch(() => undefined);
+    const replay = new AcpHistoryReplay();
+    state.replay = replay;
+    let messages: Record<string, unknown>[];
+    try {
+      await this.ensureClient(state, true);
+      // Updates may already have arrived (and ended the replay) during `session/load`.
+      if (!replay.ended) await this.collectReplay(state);
+      messages = replay.finish();
+    } catch {
+      return;
+    } finally {
+      state.replay = undefined;
+      state.replaySettle = undefined;
+    }
+    state.transcript = messages;
+    state.translator.reset();
+    state.historyLoadedModified = externalModified;
+    // A local turn may have advanced `modified` further while the reload ran; keep the newer value.
+    const record = this.options.registry.get(state.id);
+    const modified = record !== undefined && record.modified > externalModified ? record.modified : externalModified;
+    this.options.registry.update(state.id, { modified, messageCount: messages.length });
+    this.emitStatus(state);
   }
 
   /** Wait for the replay end signal or the settle timeout, whichever comes first. */
@@ -702,13 +785,38 @@ export class AntigravitySessionService implements SessionRouteService {
     try {
       await client.initialize();
       state.client = client;
-      if (load) await client.sessionLoad(state.cwd, state.externalSessionId);
+      if (load) {
+        // `session/load` replays the history as `session/update` notifications.
+        // A caller that owns a replay sink (`loadHistory`) receives them; when
+        // re-establishing a client for an already-loaded session they must not
+        // leak into the live translator as assistant deltas, so a throwaway
+        // sink absorbs and discards them.
+        const absorbing = state.replay === undefined;
+        if (absorbing) state.replay = new AcpHistoryReplay();
+        try {
+          this.applyLoadedSessionInfo(state, await client.sessionLoad(state.cwd, state.externalSessionId));
+        } finally {
+          if (absorbing) state.replay = undefined;
+        }
+      }
     } catch (error) {
       state.client = undefined;
       await client.close().catch(() => undefined);
       throw error;
     }
     return client;
+  }
+
+  /**
+   * Capture the agent's current model and model catalog from a `session/load`
+   * result so discovered sessions report their model instead of "no model".
+   * The agent is the source of truth for a resumed session; a missing or
+   * unrecognized value keeps whatever state the session already has.
+   */
+  private applyLoadedSessionInfo(state: AntigravitySessionState, loaded: unknown): void {
+    const info = sessionModelInfo(loaded);
+    if (info.model !== undefined) state.model = info.model;
+    if (state.models.length === 0) state.models = info.models;
   }
 
   private async runPromptTurn(state: AntigravitySessionState, client: AcpClientLike, text: string): Promise<void> {
@@ -898,6 +1006,41 @@ function permissionSummary(request: AcpPermissionRequest): string {
     }
   }
   return typeof request.toolCall["name"] === "string" ? request.toolCall["name"] : "tool";
+}
+
+/**
+ * The current model and model catalog from a `session/new` or `session/load`
+ * result. The agent reports the active model as `models.currentModelId` or as
+ * the `currentValue` of the `model` config option (keyed `id` or `configId`
+ * across builds); the catalog is `models.availableModels`, whose descriptors
+ * carry `modelId` plus a display `name`.
+ */
+function sessionModelInfo(result: unknown): { model: SessionModel | undefined; models: AcpModelDescriptor[] } {
+  const record = isRecord(result) ? result : {};
+  const modelsRecord = isRecord(record["models"]) ? record["models"] : {};
+  const models = Array.isArray(modelsRecord["availableModels"])
+    ? modelsRecord["availableModels"].filter(isRecord)
+    : [];
+  const configOptions = Array.isArray(record["configOptions"]) ? record["configOptions"].filter(isRecord) : [];
+  const modelOption = configOptions.find((option) => option["id"] === "model" || option["configId"] === "model");
+  const configValue = modelOption === undefined ? undefined : modelOption["currentValue"];
+  const current = nonEmptyString(modelsRecord["currentModelId"]) ?? nonEmptyString(configValue);
+  if (current === undefined) return { model: undefined, models };
+  const currentModel = models.find((model) => model["modelId"] === current || model["name"] === current);
+  const displayName = currentModel === undefined ? undefined : currentModel["name"];
+  return {
+    model: { provider: "antigravity", id: current, ...(typeof displayName === "string" && displayName !== "" ? { name: displayName } : {}) },
+    models,
+  };
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/** Technical id of a model descriptor: `modelId` first, then `id`, then `name` as last fallback. */
+function modelPickerId(model: AcpModelDescriptor): string | undefined {
+  return nonEmptyString(model["modelId"]) ?? nonEmptyString(model["id"]) ?? nonEmptyString(model.name);
 }
 
 /** Turn-final `usage` may arrive snake_case or camelCase; ignore anything unrecognizable. */
