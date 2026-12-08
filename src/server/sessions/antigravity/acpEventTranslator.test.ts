@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AcpEventTranslator } from "./acpEventTranslator.js";
+import { AcpEventTranslator, AcpHistoryReplay } from "./acpEventTranslator.js";
 
 describe("AcpEventTranslator message chunks", () => {
   it("translates agent_message_chunk into assistant.delta and accumulates the stream", () => {
@@ -147,6 +147,52 @@ describe("AcpEventTranslator tool calls", () => {
 
     const closed = translator.handleUpdate({ sessionUpdate: "tool_call_update", toolCallId: "ask-1", status: "completed" });
     expect(closed.ask).toEqual({ phase: "closed", toolCallId: "ask-1" });
+  });
+});
+
+describe("AcpHistoryReplay turn separation", () => {
+  it("keeps consecutive agent message chunks as separate blocks instead of gluing them", () => {
+    const replay = new AcpHistoryReplay();
+    replay.handle({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "frage" } });
+    // The agent replays whole messages, not token deltas: two consecutive
+    // chunks are two replies and must not merge into one glued block.
+    replay.handle({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "erste Antwort." } });
+    replay.handle({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Letzte IDLE-Watch-Meldung quittiert." } });
+
+    const messages = replay.finish();
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toEqual({
+      role: "assistant",
+      content: [
+        { type: "text", text: "erste Antwort." },
+        { type: "text", text: "Letzte IDLE-Watch-Meldung quittiert." },
+      ],
+    });
+  });
+
+  it("still separates turns at user messages and tool calls", () => {
+    const replay = new AcpHistoryReplay();
+    replay.handle({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "eins" } });
+    replay.handle({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A" } });
+    replay.handle({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "zwei" } });
+    replay.handle({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "B" } });
+    replay.handle({ sessionUpdate: "tool_call", toolCallId: "call-1", name: "run_command", status: "completed" });
+    replay.handle({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "C" } });
+
+    const messages = replay.finish();
+    expect(messages.map((message) => message["role"])).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(messages[3]?.["content"]).toEqual([
+      { type: "text", text: "B" },
+      { type: "tool_call", toolCallId: "call-1", toolName: "run_command", status: "completed" },
+      { type: "text", text: "C" },
+    ]);
+  });
+
+  it("reports the replay end on a meta-update", () => {
+    const replay = new AcpHistoryReplay();
+    expect(replay.ended).toBe(false);
+    expect(replay.handle({ sessionUpdate: "session_info_update", title: "t" })).toBe(true);
+    expect(replay.ended).toBe(true);
   });
 });
 

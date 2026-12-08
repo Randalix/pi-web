@@ -247,6 +247,42 @@ describe("SessionBackendRouter", () => {
     });
   });
 
+  describe("notification inbox", () => {
+    function emptyInbox(id: string, cwd: string) {
+      return {
+        daemonInstanceId: "foreign-session-backend",
+        catalogRevision: 0,
+        summary: { sessionId: id, cwd, inboxRevision: 0, retainedCount: 0, discardedCount: 0 },
+        notifications: [],
+        dismissThrough: { order: 0, overflowWatermark: 0 },
+      };
+    }
+
+    it("answers a clean empty inbox for foreign sessions instead of delegating to Pi", () => {
+      const piInbox: Spy = vi.fn();
+      const pi = stubService({ notificationInbox: piInbox, dismissNotification: piInbox, dismissAllNotifications: piInbox });
+      registry.upsert(foreignRecord({ id: "acp-1", backend: "antigravity", cwd: "/work", externalSessionId: "ext-1" }));
+      const router = new SessionBackendRouter({ pi, delegates: { antigravity: stubService() }, registry });
+
+      expect(router.notificationInbox({ id: "acp-1", cwd: "/work" })).toEqual(emptyInbox("acp-1", "/work"));
+      expect(router.dismissNotification({ id: "acp-1", cwd: "/work" }, { daemonInstanceId: "daemon-1", notificationId: "n-1" })).toEqual(emptyInbox("acp-1", "/work"));
+      expect(router.dismissAllNotifications({ id: "acp-1", cwd: "/work" }, { daemonInstanceId: "daemon-1", throughOrder: 3, throughOverflowWatermark: 0 })).toEqual(emptyInbox("acp-1", "/work"));
+      // The Pi notification store does not know foreign session ids; delegating
+      // would answer 404 "Session not found".
+      expect(piInbox).not.toHaveBeenCalled();
+    });
+
+    it("delegates the notification inbox for Pi sessions", () => {
+      const inbox = { daemonInstanceId: "daemon-1", catalogRevision: 1, summary: { sessionId: "pi-1", cwd: "/work", inboxRevision: 1, retainedCount: 0, discardedCount: 0 }, notifications: [], dismissThrough: { order: 0, overflowWatermark: 0 } };
+      const piInbox: Spy = vi.fn(() => inbox);
+      const pi = stubService({ notificationInbox: piInbox });
+      const router = new SessionBackendRouter({ pi, registry });
+
+      expect(router.notificationInbox({ id: "pi-1", cwd: "/work" })).toBe(inbox);
+      expect(piInbox).toHaveBeenCalledWith({ id: "pi-1", cwd: "/work" });
+    });
+  });
+
   describe("shutdown", () => {
     it("shuts down delegates only, never Pi", async () => {
       const piShutdown: Spy = vi.fn(() => Promise.resolve());

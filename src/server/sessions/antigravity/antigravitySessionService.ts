@@ -177,7 +177,7 @@ export class AntigravitySessionService implements SessionRouteService {
     if (this.options.defaultModel !== undefined) {
       try {
         await client.setConfigOption(created.sessionId, "model", this.options.defaultModel);
-        state.model = { id: this.options.defaultModel, name: this.options.defaultModel };
+        state.model = { provider: "antigravity", id: this.options.defaultModel, name: this.options.defaultModel };
       } catch {
         // A rejected default model must not block session creation; the picker still shows the agent's models.
       }
@@ -250,7 +250,7 @@ export class AntigravitySessionService implements SessionRouteService {
     }
     const client = await this.ensureClient(state, state.client === undefined);
     await client.setConfigOption(state.externalSessionId, "model", modelId);
-    state.model = { id: modelId, name: modelId };
+    state.model = { provider: "antigravity", id: modelId, name: modelId };
     this.emitStatus(state);
     return this.buildStatus(state);
   }
@@ -599,8 +599,7 @@ export class AntigravitySessionService implements SessionRouteService {
   private createState(record: SessionBackendRecord, created?: AcpSessionNewResult): AntigravitySessionState {
     const existing = this.states.get(record.id);
     if (existing !== undefined) return existing;
-    const configModel = created?.configOptions
-      ?.find((option) => option.configId === "model")?.currentValue;
+    const info = sessionModelInfo(created);
     const state: AntigravitySessionState = {
       id: record.id,
       cwd: record.cwd,
@@ -609,12 +608,11 @@ export class AntigravitySessionService implements SessionRouteService {
       transcript: [],
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       isStreaming: false,
-      model: typeof configModel === "string" && configModel !== ""
-        ? { id: configModel, name: configModel }
-        : this.options.defaultModel === undefined
+      model: info.model
+        ?? (this.options.defaultModel === undefined
           ? undefined
-          : { id: this.options.defaultModel, name: this.options.defaultModel },
-      models: created?.models?.availableModels ?? [],
+          : { provider: "antigravity", id: this.options.defaultModel, name: this.options.defaultModel }),
+      models: info.models,
       pendingDialogs: [],
       pendingAsks: new Map(),
       client: undefined,
@@ -702,13 +700,38 @@ export class AntigravitySessionService implements SessionRouteService {
     try {
       await client.initialize();
       state.client = client;
-      if (load) await client.sessionLoad(state.cwd, state.externalSessionId);
+      if (load) {
+        // `session/load` replays the history as `session/update` notifications.
+        // A caller that owns a replay sink (`loadHistory`) receives them; when
+        // re-establishing a client for an already-loaded session they must not
+        // leak into the live translator as assistant deltas, so a throwaway
+        // sink absorbs and discards them.
+        const absorbing = state.replay === undefined;
+        if (absorbing) state.replay = new AcpHistoryReplay();
+        try {
+          this.applyLoadedSessionInfo(state, await client.sessionLoad(state.cwd, state.externalSessionId));
+        } finally {
+          if (absorbing) state.replay = undefined;
+        }
+      }
     } catch (error) {
       state.client = undefined;
       await client.close().catch(() => undefined);
       throw error;
     }
     return client;
+  }
+
+  /**
+   * Capture the agent's current model and model catalog from a `session/load`
+   * result so discovered sessions report their model instead of "no model".
+   * The agent is the source of truth for a resumed session; a missing or
+   * unrecognized value keeps whatever state the session already has.
+   */
+  private applyLoadedSessionInfo(state: AntigravitySessionState, loaded: unknown): void {
+    const info = sessionModelInfo(loaded);
+    if (info.model !== undefined) state.model = info.model;
+    if (state.models.length === 0) state.models = info.models;
   }
 
   private async runPromptTurn(state: AntigravitySessionState, client: AcpClientLike, text: string): Promise<void> {
@@ -898,6 +921,36 @@ function permissionSummary(request: AcpPermissionRequest): string {
     }
   }
   return typeof request.toolCall["name"] === "string" ? request.toolCall["name"] : "tool";
+}
+
+/**
+ * The current model and model catalog from a `session/new` or `session/load`
+ * result. The agent reports the active model as `models.currentModelId` or as
+ * the `currentValue` of the `model` config option (keyed `id` or `configId`
+ * across builds); the catalog is `models.availableModels`, whose descriptors
+ * carry `modelId` plus a display `name`.
+ */
+function sessionModelInfo(result: unknown): { model: SessionModel | undefined; models: AcpModelDescriptor[] } {
+  const record = isRecord(result) ? result : {};
+  const modelsRecord = isRecord(record["models"]) ? record["models"] : {};
+  const models = Array.isArray(modelsRecord["availableModels"])
+    ? modelsRecord["availableModels"].filter(isRecord)
+    : [];
+  const configOptions = Array.isArray(record["configOptions"]) ? record["configOptions"].filter(isRecord) : [];
+  const modelOption = configOptions.find((option) => option["id"] === "model" || option["configId"] === "model");
+  const configValue = modelOption === undefined ? undefined : modelOption["currentValue"];
+  const current = nonEmptyString(modelsRecord["currentModelId"]) ?? nonEmptyString(configValue);
+  if (current === undefined) return { model: undefined, models };
+  const currentModel = models.find((model) => model["modelId"] === current || model["name"] === current);
+  const displayName = currentModel === undefined ? undefined : currentModel["name"];
+  return {
+    model: { provider: "antigravity", id: current, ...(typeof displayName === "string" && displayName !== "" ? { name: displayName } : {}) },
+    models,
+  };
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 /** Turn-final `usage` may arrive snake_case or camelCase; ignore anything unrecognizable. */

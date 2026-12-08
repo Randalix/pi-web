@@ -105,19 +105,16 @@ export class AcpHistoryReplay {
     this.toolBlocks.clear();
   }
 
-  /** Append replay text, merging into the previous block of the same channel. */
+  /**
+   * Append replay text as its own block. The agent delivers replay chunks as
+   * whole messages, not token deltas (verified against `agy acp`
+   * `session/load`), so merging consecutive chunks would glue two separate
+   * replies together without any separator. Each chunk stays a distinct
+   * paragraph inside the turn's assistant message.
+   */
   private appendTextBlock(channel: "text" | "thinking", text: string): void {
     if (text === "") return;
-    const field = channel === "text" ? "text" : "thinking";
-    const last = this.blocks.at(-1);
-    if (last !== undefined) {
-      const previous = last["type"] === channel ? last[field] : undefined;
-      if (typeof previous === "string") {
-        last[field] = previous + text;
-        return;
-      }
-    }
-    this.blocks.push({ type: channel, [field]: text });
+    this.blocks.push(channel === "text" ? { type: "text", text } : { type: "thinking", thinking: text });
   }
 
   private trackToolCall(update: Record<string, unknown>): void {
