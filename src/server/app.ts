@@ -50,6 +50,8 @@ import { MachineService } from "./machines/machineService.js";
 import { registerMachineRoutes } from "./machines/machineRoutes.js";
 import { installationDisplayName } from "../shared/installationName.js";
 import { registerMachineProxyRoutes } from "./machines/machineProxyRoutes.js";
+import { MachineWakeGate } from "./machines/custom/machineWakeGate.js";
+import { registerApiTokenAuth } from "./custom/apiTokenAuth.js";
 import { registerPluginBackendChannelProxyRoutes } from "./plugins/pluginBackendChannelProxyRoutes.js";
 import { installPluginBackendChannelWebSocketPayloadLimit } from "./webSocketBridge.js";
 import { registerPluginBackendResourceProxyRoutes } from "./plugins/pluginBackendResourceProxyRoutes.js";
@@ -187,6 +189,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   await app.register(fastifyWebsocket);
   installPluginBackendChannelWebSocketPayloadLimit(app.websocketServer);
+  // Optional bearer-token gate; without PI_WEB_API_TOKEN this stays a no-op.
+  // Registered after the websocket plugin so refused upgrades are torn down.
+  registerApiTokenAuth(app);
 
   const projects = deps.projects ?? new ProjectService(new ProjectStore());
   const activeHostAccess = startupConfig.hostAccess === undefined ? null : requireHostAccess(startupConfig.hostAccess);
@@ -295,7 +300,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerWorkspaceDeletionRoutes(app, sessionDaemon);
   registerWorkspaceDeletionRoutes(app, sessionDaemon, "/api/machines/local");
 
-  registerMachineProxyRoutes(app, machines);
+  registerMachineProxyRoutes(app, machines, undefined, new MachineWakeGate());
 
   const packagedClientDist = join(dirname(fileURLToPath(import.meta.url)), "..", "client");
   const clientDist = deps.clientDist ?? (existsSync(packagedClientDist) ? packagedClientDist : join(process.cwd(), "dist", "client"));
